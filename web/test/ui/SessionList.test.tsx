@@ -45,6 +45,35 @@ function renderList(rows = ROWS, extra: { active?: string | null; onAttach?: (na
 const rows = () => screen.getAllByRole('button')
 
 describe('SessionList', () => {
+  it('archives a session from its right-click menu, keeps it out of every group but a folded Archived one, and restores it the same way', () => {
+    const onArchive = vi.fn()
+    const insights = new Map<string, AgentInsight>([['cc-demo', { session: 'cc-demo', agent: 'claude', state: 'waiting', artifacts: [], commits: 0 }]])
+    const { rerender } = render(<SessionList sessions={ROWS} insights={insights} now={NOW * 1000} active={null} onAttach={vi.fn()} archived={new Set()} onArchive={onArchive} />)
+    fireEvent.contextMenu(screen.getByRole('button', { name: /^old/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Archive old' }))
+    expect(onArchive).toHaveBeenCalledWith('old', true)
+    expect(screen.queryByRole('menu')).toBeNull()
+    rerender(<SessionList sessions={ROWS} insights={insights} now={NOW * 1000} active={null} onAttach={vi.fn()} archived={new Set(['old', 'cc-demo'])} onArchive={onArchive} />)
+    expect(screen.queryByRole('button', { name: /^old/ })).toBeNull()
+    expect(screen.getByRole('group', { name: 'Nothing needs you' })).toBeInTheDocument()
+    const shelf = screen.getByRole('button', { name: /^Archived 2/ })
+    expect(shelf).toHaveTextContent('Archived 2 · 1 needs you')
+    fireEvent.click(shelf)
+    fireEvent.contextMenu(screen.getByRole('button', { name: /^old/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Restore old' }))
+    expect(onArchive).toHaveBeenLastCalledWith('old', false)
+  })
+
+  it('closes the right-click menu on Escape without archiving', () => {
+    const onArchive = vi.fn()
+    render(<SessionList sessions={ROWS} now={NOW * 1000} active={null} onAttach={vi.fn()} archived={new Set()} onArchive={onArchive} />)
+    fireEvent.contextMenu(screen.getByRole('button', { name: /^old/ }))
+    expect(screen.getByRole('menuitem', { name: 'Archive old' })).toHaveFocus()
+    fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Archive old' }), { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(onArchive).not.toHaveBeenCalled()
+  })
+
   it('orders sessions by most recent activity', () => {
     renderList()
     expect(rows().map((r) => r.querySelector('.session-name')?.textContent)).toEqual([
