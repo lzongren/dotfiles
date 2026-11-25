@@ -169,6 +169,7 @@ export function TerminalTabs({
   dock = null,
   onSelect,
   onClose,
+  onRevive,
 }: {
   tabs: string[]
   active: string | null
@@ -182,6 +183,7 @@ export function TerminalTabs({
   dock?: FileRef | null
   onSelect: (name: string | null) => void
   onClose: (name: string) => void
+  onRevive?: (name: string) => Promise<string | null>
 }) {
   const id = useId()
   const [filesOpen, setFilesOpen] = useState<string | null>(null)
@@ -414,6 +416,7 @@ export function TerminalTabs({
               ref={tab === active ? term : undefined}
               name={tab}
               active={tab === active}
+              onRevive={onRevive ? () => onRevive(tab) : undefined}
               onSide={preview ? () => document.getElementById(`${id}-pane-${index}`)?.querySelector<HTMLElement>('.file-body')?.focus() : undefined}
               side={
                 preview ? (

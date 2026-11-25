@@ -197,6 +197,28 @@ describe('TerminalPane', () => {
     expect(sockets[1].binaryPayloads()).toHaveLength(0)
   })
 
+  it('starts an ended session again before reconnecting, and says so', async () => {
+    let done = (_: string | null) => undefined as void
+    const onRevive = vi.fn(() => new Promise<string | null>((resolve) => (done = resolve)))
+    render(<TerminalPane name="api" active onRevive={onRevive} />)
+    act(() => sockets[0].serverReady())
+    act(() => sockets[0].serverMessage(JSON.stringify({ t: 'exit', code: 0 })))
+    act(() => sockets[0].serverClose(1000))
+    expect(screen.getByText('session ended · reconnect starts it again')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'reconnect' }))
+    expect(onRevive).toHaveBeenCalledTimes(1)
+    expect(screen.getByText('starting it again…')).toBeInTheDocument()
+    expect(sockets).toHaveLength(1)
+    await act(async () => done(null))
+    expect(sockets).toHaveLength(2)
+    act(() => sockets[1].serverClose(4404))
+    fireEvent.click(screen.getByRole('button', { name: 'reconnect' }))
+    await act(async () => done('its folder no longer exists on the host'))
+    expect(screen.getByText('its folder no longer exists on the host')).toBeInTheDocument()
+    expect(sockets).toHaveLength(2)
+    expect(screen.getByRole('button', { name: 'reconnect' })).toBeInTheDocument()
+  })
+
   it('caps input queued while connecting', () => {
     render(<TerminalPane name="api" active />)
     act(() => xterms[0].dataCb?.('a'.repeat(60 * 1024)))

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { getInsights, getSessions, type ApiResult } from './api'
+import { explain, getInsights, getSessions, reviveSession, type ApiResult } from './api'
 import type { AgentInsight, SessionsResponse } from './shared/types'
 import { changeMark, laneOf, loadSeen, markSeen, type Lane } from './insights'
 import { usePoll } from './poll'
@@ -108,6 +108,7 @@ export function App() {
   const insightsAt = useRef(0)
   const failing = useRef(false)
 
+  const lastKnown = useRef(new Map<string, { path: string; agent: 'cc' | 'codex' | 'shell' }>())
   const latest = useRef<{ sessions: SessionsResponse['sessions']; insights: Map<string, AgentInsight> }>({
     sessions: [],
     insights: new Map(),
@@ -262,6 +263,18 @@ export function App() {
   }
 
   latest.current = { sessions: data.sessions, insights }
+  for (const s of data.sessions) {
+    const agent = insights.get(s.name)?.agent ?? s.cmd
+    lastKnown.current.set(s.name, { path: s.path, agent: agent === 'claude' ? 'cc' : agent === 'codex' ? 'codex' : 'shell' })
+  }
+  const revive = async (name: string) => {
+    const known = lastKnown.current.get(name)
+    if (!known) return "this tab never saw the session's folder"
+    const result = await reviveSession({ name, ...known })
+    if (result.kind !== 'ok') return explain(result)
+    pollSessions()
+    return null
+  }
   return (
     <div className="app" style={{ '--sidebar-w': `${sidebarWidth}px` } as CSSProperties}>
       <header className="topbar">
@@ -311,6 +324,7 @@ export function App() {
           dock={dock}
           onSelect={setActiveTab}
           onClose={closeTerminal}
+          onRevive={revive}
         />
         <div className="overview-wrap" hidden={activeTab !== null}>
           <Overview

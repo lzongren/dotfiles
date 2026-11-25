@@ -73,6 +73,7 @@ export function TerminalPane({
   tools,
   side,
   onSide,
+  onRevive,
   ref,
 }: {
   name: string
@@ -83,8 +84,10 @@ export function TerminalPane({
   tools?: ReactNode
   side?: ReactNode
   onSide?: () => void
+  onRevive?: () => Promise<string | null>
   ref?: Ref<TerminalHandle>
 }) {
+  const [reviving, setReviving] = useState(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<XTerm | null>(null)
   const escUntil = useRef(0)
@@ -412,8 +415,22 @@ export function TerminalPane({
     if (reconnectSignal > 0 && (gaveUpRef.current || revivableRef.current)) reconnectRef.current()
   }, [reconnectSignal])
 
-  const label =
-    status === 'connecting'
+  const ended = Boolean(onRevive) && ((status === 'closed' && why === 'session ended') || (status === 'rejected' && why === REJECTED[4404]))
+  const reconnect = () => {
+    if (!ended || !onRevive) return reconnectRef.current()
+    setReviving(true)
+    void onRevive().then((problem) => {
+      setReviving(false)
+      if (problem === null) return reconnectRef.current()
+      setWhy(problem)
+      setStatus('rejected')
+    })
+  }
+  const label = reviving
+    ? 'starting it again…'
+    : ended
+      ? `${why} · reconnect starts it again`
+      : status === 'connecting'
       ? attempt > 0
         ? `reconnecting (${attempt}/${MAX_RETRIES}) · ${why}`
         : 'connecting…'
@@ -435,8 +452,8 @@ export function TerminalPane({
         <span className="terminal-copied" role="status">
           {copyNote}
         </span>
-        {status === 'closed' || status === 'rejected' ? (
-          <button type="button" onClick={() => reconnectRef.current()}>
+        {(status === 'closed' || status === 'rejected') && !reviving ? (
+          <button type="button" onClick={reconnect}>
             reconnect
           </button>
         ) : null}
