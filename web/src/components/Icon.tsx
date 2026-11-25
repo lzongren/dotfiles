@@ -1,11 +1,11 @@
 import { useId, type ReactNode } from 'react'
 import type { AgentInsight, Session } from '../shared/types'
-import { heardAt, QUIET_AFTER } from '../insights'
+import { asksYou, heardAt, QUIET_AFTER } from '../insights'
 
 export type Tone = 'waiting' | 'bell' | 'error' | 'working' | 'quiet' | 'fresh' | 'idle'
 
 export function toneOf(session: Session, insight: AgentInsight | undefined, fresh: boolean, nowMs: number): Tone {
-  if (insight?.state === 'waiting') return 'waiting'
+  if (insight?.state === 'waiting' || asksYou(insight, nowMs)) return 'waiting'
   if (insight?.state === 'error') return 'error'
   if (insight?.state === 'working') return Math.floor(nowMs / 1000) - heardAt(session, insight) >= QUIET_AFTER ? 'quiet' : 'working'
   if (insight?.state === 'ready') return fresh ? 'fresh' : 'idle'
