@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from typing import Any, Callable, Dict, List, Optional
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+import fleetlib as fl  # noqa: E402
+
+SHELLS = {"sh", "bash", "zsh", "dash"}
+ASK_NOTICES = {"", "permission_prompt", "idle_prompt"}
+
+
+def tmux() -> str:
+    return os.environ.get("FLEET_TMUX", "tmux")
+
+
+def one_line(text: Any, limit: int = 200) -> str:
+    for line in str(text or "").splitlines():
+        if line.strip():
+            return line.strip()[:limit]
+    return ""
+
+
+def window_cc() -> str:
+    pane = os.environ.get("TMUX_PANE", "")
+    return fl.run([tmux(), "show", "-wv", "-t", pane, "@cc"]) if pane else ""
+
+
+def pane_link() -> str:
+    pane = os.environ.get("TMUX_PANE", "")
+    if not pane:
+        return ""
+    where = fl.run([tmux(), "display", "-p", "-t", pane, "#{session_name}:#{window_index}"])
+    return "tmux:" + where if where else ""
+
+
+def agent_pid() -> int:
+    pid = os.getppid()
+    for _ in range(3):
+        parts = fl.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)]).split(None, 1)
+        if len(parts) < 2 or os.path.basename(parts[1]) not in SHELLS:
+            break
+        pid = int(parts[0])
+    return pid
+
+
+def hook_state(data: Dict[str, Any], cc: Callable[[], str]) -> Optional[str]:
+    event = data.get("hook_event_name") or data.get("type")
+    tool = data.get("tool_name")
+    if event == "SessionStart":
+        # compact fires mid-turn; startup/resume/clear start idle.
+        return "busy" if data.get("source") == "compact" else "done"
+    if event == "agent-turn-complete":
+        return "done"
+    if event == "UserPromptSubmit":
+        return "busy"
+    if event == "PreToolUse" and tool == "AskUserQuestion":
+        return "ask"
+    if event == "PostToolUse" and tool == "AskUserQuestion":
+        return "busy"
+    if event == "Notification" and data.get("notification_type", "") in ASK_NOTICES:
+        return "ask"
+    if event == "PermissionRequest":
+        return "ask"
+    if event == "Stop":
+        seen = cc()
+        if seen == "busy":
+            # tmux-beacon may restamp @cc just after Stop fires.
+            time.sleep(0.15)
+            seen = cc()
+        return "wait" if seen == "wait" else "done"
+    if event == "SessionEnd":
+        return "gone"
+    return None
+
+
+def hook_need(data: Dict[str, Any]) -> str:
+    event = data.get("hook_event_name")
+    tool_input = data.get("tool_input") or {}
+    if event == "UserPromptSubmit":
+        return one_line(data.get("prompt"))
+    if event == "PreToolUse":
+        questions = tool_input.get("questions") or [{}]
+        return one_line(questions[0].get("question"))
+    if event == "Notification":
+        return one_line(data.get("message"))
+    if event == "PermissionRequest":
+        return one_line(
+            "allow {} {}".format(data.get("tool_name", ""), tool_input.get("command", ""))
+        )
+    return one_line(data.get("last_assistant_message") or data.get("last-assistant-message"))
+
+
+def hook_row(data: Dict[str, Any], agent: str, cc: Callable[[], str]) -> Optional[fl.Row]:
+    state = hook_state(data, cc)
+    sid = data.get("session_id") or data.get("thread-id")
+    if state is None or not sid:
+        return None
+    try:
+        need = hook_need(data)
+    except (AttributeError, IndexError, TypeError):
+        need = ""
+    pid = agent_pid()
+    return {
+        "v": 1,
+        "id": str(sid),
+        "host": fl.host(),
+        "agent": agent,
+        "folder": str(data.get("cwd") or os.getcwd()),
+        "state": state,
+        "need": need,
+        "link": pane_link(),
+        "item": os.environ.get("FLEET_ITEM", ""),
+        "pid": pid,
+        "start": fl.proc_start(pid),
+        "at": fl.now(),
+    }
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    try:
+        if args.payload:
+            data = json.loads(args.payload)
+            agent = args.agent or "codex"
+        else:
+            data = json.loads(sys.stdin.read() or "{}")
+            agent = args.agent or ("codex" if "turn_id" in data else "claude")
+        row = hook_row(data, agent, window_cc)
+        if row is not None:
+            fl.append(fl.outbox_path(), row)
+    except Exception:
+        pass
+    return 0
+
+
+def cmd_row(args: argparse.Namespace) -> int:
+    fl.append(
+        fl.outbox_path(),
+        {
+            "v": 1,
+            "id": args.id,
+            "host": fl.host(),
+            "agent": args.agent,
+            "folder": args.folder or os.getcwd(),
+            "state": args.state,
+            "need": args.need,
+            "link": args.link,
+            "item": args.item if args.item is not None else os.environ.get("FLEET_ITEM", ""),
+            "pid": args.pid,
+            "at": fl.now(),
+        },
+    )
+    return 0
+
+
+def show(rows: List[fl.Row], as_json: bool, keys: List[str]) -> int:
+    if as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+    else:
+        for row in rows:
+            print("\t".join(str(row.get(k, "")) for k in keys))
+    return 0
+
+
+def cmd_rows(args: argparse.Namespace) -> int:
+    rows = list(fl.fold_dir("outbox").values())
+    return show(rows, args.json, ["state", "host", "agent", "folder", "need", "link", "id"])
+
+
+def inbox_items() -> Dict[str, fl.Row]:
+    return fl.fold_dir("inbox", first="mac.jsonl", keep=("text", "folder", "ref"))
+
+
+def cmd_inbox(args: argparse.Namespace) -> int:
+    items = [i for i in inbox_items().values() if not args.state or i.get("state") == args.state]
+    return show(items, args.json, ["state", "kind", "source", "id", "folder", "text"])
+
+
+def cmd_inbox_add(args: argparse.Namespace) -> int:
+    fl.append(
+        fl.inbox_path(),
+        {
+            "v": 1,
+            "id": args.id,
+            "source": args.source,
+            "kind": args.kind,
+            "state": args.state,
+            "text": args.text,
+            "folder": args.folder,
+            "row": args.row,
+            "ref": args.ref,
+            "at": fl.now(),
+        },
+    )
+    return 0
+
+
+def has_session(name: str) -> bool:
+    argv = [tmux(), "has-session", "-t", "=" + name]
+    return subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
+
+
+def cmd_dispatch(args: argparse.Namespace) -> int:
+    folder = os.path.abspath(os.path.expanduser(args.folder))
+    sid = str(uuid.uuid4())
+    base = "cc-" + re.sub(r"[.:]", "_", os.path.basename(folder.rstrip("/")) or "root")
+    name, n = base, 2
+    while has_session(name):
+        name, n = "{}-{}".format(base, n), n + 1
+    claude = os.environ.get("FLEET_CLAUDE", "claude")
+    argv = [tmux(), "new-session", "-d", "-s", name, "-c", folder, "-e"]
+    argv += ["FLEET_ITEM=" + args.item, "--", claude, "--session-id", sid, "-n", name]
+    # "--" so a task text that starts with "-" is the prompt, not a claude flag.
+    argv += ["--", args.text]
+    subprocess.run(argv, check=True, stdin=subprocess.DEVNULL)
+    item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
+    item.update(state="dispatched", folder=folder, at=fl.now())
+    item.setdefault("text", args.text)
+    fl.append(fl.inbox_path(), item)
+    print(sid)
+    return 0
+
+
+def link_target(link: str) -> str:
+    for prefix in ("tmux:", "devbox "):
+        if link.startswith(prefix):
+            return "=" + link.split(prefix, 1)[1]
+    return ""
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    row = fl.fold_dir("outbox").get(args.row)
+    target = link_target(str((row or {}).get("link", "")))
+    if not target:
+        print("fleet: row {} has no tmux link".format(args.row), file=sys.stderr)
+        return 1
+    subprocess.run([tmux(), "send-keys", "-t", target, "-l", args.text], check=True)
+    subprocess.run([tmux(), "send-keys", "-t", target, "Enter"], check=True)
+    return 0
+
+
+def cmd_reap(args: argparse.Namespace) -> int:
+    path = fl.outbox_path()
+    for row in list(fl.fold(fl.read(path)).values()):
+        pid = int(row.get("pid") or 0)
+        if row.get("state") != "gone" and pid > 0 and not fl.alive(pid, str(row.get("start", ""))):
+            row.update(state="gone", at=fl.now())
+            fl.append(path, row)
+    return 0
+
+
+def cmd_compact(args: argparse.Namespace) -> int:
+    fl.compact(fl.outbox_path())
+    fl.compact(fl.inbox_path())
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(prog="fleet")
+    sub = top.add_subparsers(dest="cmd")
+    sub.required = True
+
+    p = sub.add_parser("row", help="append an outbox row")
+    p.add_argument("--id", required=True)
+    p.add_argument("--state", required=True, choices=["busy", "ask", "done", "wait", "gone"])
+    p.add_argument("--need", default="")
+    p.add_argument("--link", default="")
+    p.add_argument("--item")
+    p.add_argument("--agent", default="system")
+    p.add_argument("--folder")
+    p.add_argument("--pid", type=int, default=0)
+    p.set_defaults(fn=cmd_row)
+
+    p = sub.add_parser("hook", help="write a row from Claude/Codex hook JSON on stdin")
+    p.add_argument("--agent", choices=["claude", "codex"])
+    p.add_argument("payload", nargs="?", help="Codex notify JSON")
+    p.set_defaults(fn=cmd_hook)
+
+    for name, fn in (("rows", cmd_rows), ("inbox", cmd_inbox)):
+        p = sub.add_parser(name)
+        p.add_argument("--json", action="store_true")
+        if name == "inbox":
+            p.add_argument("--state")
+        p.set_defaults(fn=fn)
+
+    p = sub.add_parser("inbox-add", help="append to this host's inbox file")
+    p.add_argument("--id", required=True)
+    p.add_argument("--source", required=True)
+    p.add_argument("--kind", required=True, choices=["task", "answer", "complete"])
+    p.add_argument("--text", required=True)
+    p.add_argument("--folder", default="")
+    p.add_argument("--row", default="")
+    p.add_argument("--ref", default="")
+    p.add_argument("--state", default="new", choices=["new", "dispatched", "done", "dropped"])
+    p.set_defaults(fn=cmd_inbox_add)
+
+    p = sub.add_parser("dispatch", help="start a worker in tmux")
+    p.add_argument("--item", required=True)
+    p.add_argument("--folder", required=True)
+    p.add_argument("--text", required=True)
+    p.set_defaults(fn=cmd_dispatch)
+
+    p = sub.add_parser("send", help="type text into a row's tmux pane")
+    p.add_argument("--row", required=True)
+    p.add_argument("--text", required=True)
+    p.set_defaults(fn=cmd_send)
+
+    sub.add_parser("reap", help="mark rows of dead agents gone").set_defaults(fn=cmd_reap)
+    sub.add_parser("compact", help="compact this host's files").set_defaults(fn=cmd_compact)
+    return top
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parser().parse_args(argv)
+    code: int = args.fn(args)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
