@@ -34,6 +34,8 @@ if cmd == "show":
     print(os.environ.get("STUB_CC", ""))
 elif cmd == "display":
     print("work:2")
+elif cmd == "display-message":
+    print(json.loads(os.environ.get("STUB_PANES", "{{}}")).get(sys.argv[4], ""))
 elif cmd == "has-session":
     sys.exit(0 if sys.argv[3] in os.environ.get("STUB_HAVE", "").split(",") else 1)
 elif cmd == "new-session":
@@ -864,44 +866,65 @@ class ProjectTest(FleetCase):
         (made,) = json.loads(self.fleet("projects", "--json").stdout)[0]["steps"]
         self.assertEqual((made["tags"], made["kind"]), (["allow/self-dm"], "wait"))
 
+    def pane(self, **env: str) -> int:
+        proc = subprocess.Popen(["sleep", "60"], env=dict(os.environ, **env))
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc.pid
+
     def test_agent_roles_limit_send_dispatch_and_ask(self) -> None:
-        fl.append(fl.outbox_path(), {"id": "lead", "role": "lead", "link": "tmux:fleet-lead:1"})
-        fl.append(
-            fl.outbox_path(),
-            {"id": "w", "role": "worker", "project": "proj:a", "link": "tmux:w:1"},
+        panes = {
+            "=fleet-lead:1": self.pane(FLEET_ROLE="lead"),
+            "=w:1": self.pane(FLEET_ROLE="worker", FLEET_PROJECT="proj:a"),
+            "=x:1": self.pane(FLEET_ROLE="worker", FLEET_PROJECT="proj:b"),
+        }
+        os.environ["STUB_PANES"] = json.dumps(panes)
+        rows = (
+            ("lead", "lead", "", "fleet-lead:1"),
+            ("w", "worker", "proj:a", "w:1"),
+            ("x", "worker", "proj:b", "x:1"),
+            ("forged", "worker", "proj:a", "fleet-lead:1"),
         )
-        fl.append(
-            fl.outbox_path(),
-            {"id": "x", "role": "worker", "project": "proj:b", "link": "tmux:x:1"},
-        )
+        for rid, role, project, link in rows:
+            row = {"id": rid, "role": role, "project": project, "link": "tmux:" + link}
+            fl.append(fl.outbox_path(), row)
         worker = str(self.root / "worker.json")
         Path(worker).write_text("{}")
         fam = {"FLEET_ROLE": "plead", "FLEET_PROJECT": "proj:a", "FLEET_WORKER_SETTINGS": worker}
+        lead = {"FLEET_ROLE": "lead", "FLEET_WORKER_SETTINGS": worker}
         send = ["send", "--text", "hi", "--row"]
-        for row, env, ok in (
+        cases = [
             ("lead", {"FLEET_ROLE": "worker"}, False),
             ("w", {"FLEET_ROLE": "worker"}, False),
             ("lead", fam, False),
             ("x", fam, False),
+            ("forged", fam, False),
             ("w", fam, True),
-            ("lead", {"FLEET_ROLE": "lead"}, True),
+            ("lead", lead, False),
+            ("forged", lead, False),
+            ("x", lead, True),
             ("w", {"FLEET_ROLE": "bogus"}, False),
-        ):
-            with self.subTest(row=row, env=env):
-                self.assertEqual(self.fleet(*send, row, env=env).returncode == 0, ok)
+        ]
+        if not Path("/proc/self/environ").exists():
+            cases = [c for c in cases if c[0] != "forged" and c != ("lead", lead, False)]
+        for rid, env, ok in cases:
+            with self.subTest(row=rid, env=env):
+                self.assertEqual(self.fleet(*send, rid, env=env).returncode == 0, ok)
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "set", "--id", "proj:b", "--title", "B")
         go = ["dispatch", "--item", "i", "--folder", str(self.root / "d"), "--text", "x"]
-        lead = {"FLEET_ROLE": "lead", "FLEET_WORKER_SETTINGS": worker}
-        for extra, env, ok in (
-            ([], {"FLEET_ROLE": "worker", "FLEET_WORKER_SETTINGS": worker}, False),
-            ([], {"FLEET_ROLE": "lead"}, False),
-            (["--settings", str(self.root / "other.json")], lead, False),
-            (["--settings", worker], lead, True),
-            (["--project", "proj:a", "--role", "plead"], fam, False),
-            (["--project", "proj:b"], fam, False),
+        for extra, env, err in (
+            ([], {"FLEET_ROLE": "worker", "FLEET_WORKER_SETTINGS": worker}, "not allowed"),
+            ([], {"FLEET_ROLE": "lead"}, "only with FLEET_WORKER_SETTINGS"),
+            (["--settings", str(self.root / "o.json")], lead, "only with FLEET_WORKER_SETTINGS"),
+            (["--project", "proj:a", "--role", "plead"], fam, "only workers in its own project"),
+            (["--project", "proj:b"], fam, "only workers in its own project"),
         ):
             with self.subTest(extra=extra, env=env):
-                self.assertEqual(self.fleet(*go, *extra, env=env).returncode == 0, ok)
-        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+                got = self.fleet(*go, *extra, env=env)
+                self.assertNotEqual(got.returncode, 0)
+                self.assertIn(err, got.stderr)
+        self.assertEqual(self.fleet(*go, "--settings", worker, env=lead).returncode, 0)
         done = self.fleet(*go, "--project", "proj:a", env=fam)
         self.assertEqual(done.returncode, 0, done.stderr)
         start = [c for c in self.tmux_calls() if c[0] == "new-session"][-1]
@@ -911,6 +934,41 @@ class ProjectTest(FleetCase):
             got = self.fleet(*ask, env={"FLEET_ROLE": role})
             self.assertNotEqual(got.returncode, 0, role)
             self.assertIn("not allowed for FLEET_ROLE=" + role, got.stderr)
+
+    @unittest.skipUnless(Path("/proc/self/environ").exists(), "needs /proc")
+    def test_a_child_cannot_drop_or_forge_its_session_env(self) -> None:
+        open_json = str(self.root / "open.json")
+        worker = str(self.root / "worker.json")
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "set", "--id", "proj:b", "--title", "B")
+        fl.append(fl.outbox_path(), {"id": "r", "link": "tmux:w:1"})
+        os.environ["STUB_PANES"] = json.dumps({"=w:1": self.pane(FLEET_ROLE="worker")})
+        go = "dispatch --item i --folder {} --text x".format(self.root / "d")
+        for env, inner in (
+            ({"FLEET_ROLE": "worker"}, "env -u FLEET_ROLE {fleet} send --row r --text hi"),
+            (
+                {"FLEET_ROLE": "worker"},
+                "FLEET_ROLE=lead {fleet} ask --project proj:a --step q" " --question Q --rec R",
+            ),
+            (
+                {"FLEET_ROLE": "plead", "FLEET_PROJECT": "proj:a", "FLEET_WORKER_SETTINGS": worker},
+                "FLEET_WORKER_SETTINGS={o} {fleet} " + go + " --project proj:a --settings {o}",
+            ),
+            (
+                {"FLEET_ROLE": "plead", "FLEET_PROJECT": "proj:a", "FLEET_WORKER_SETTINGS": worker},
+                "FLEET_PROJECT=proj:b {fleet} " + go + " --project proj:b",
+            ),
+        ):
+            command = inner.format(fleet="{} {}".format(sys.executable, FLEET), o=open_json)
+            with self.subTest(command=command):
+                got = subprocess.run(
+                    ["bash", "-c", command + "; exit $?"],
+                    env=dict(os.environ, **env),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(got.returncode, 0, got.stderr)
+        self.assertEqual([c for c in self.tmux_calls() if c[0] in ("send-keys", "new-session")], [])
 
     def test_step_rec_answer_and_waiting_on_round_trip(self) -> None:
         self.ok("project", "set", "--id", "proj:a", "--title", "A")

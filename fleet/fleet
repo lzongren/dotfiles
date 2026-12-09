@@ -255,9 +255,47 @@ def fit(project: fl.Row) -> fl.Row:
     return project
 
 
+RANK = {"worker": 0, "plead": 1, "lead": 2}
+
+
+def proc_env(pid: int) -> Dict[str, str]:
+    try:
+        raw = Path("/proc/{}/environ".format(pid)).read_bytes().decode(errors="replace")
+    except (OSError, ValueError):
+        return {}
+    return dict(kv.split("=", 1) for kv in raw.split("\0") if "=" in kv)
+
+
+def parent_pid(pid: int) -> int:
+    try:
+        stat = Path("/proc/{}/stat".format(pid)).read_text()
+        return int(stat.rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def agent_env() -> Dict[str, str]:
+    """FLEET_* of the least trusted fleet session above this process, from start-time environs."""
+    # A process cannot change its own /proc environ, so an `unset` or `env -u` in a shade's
+    # shell does not lift the role its claude process started with.
+    if not Path("/proc/self/environ").exists():
+        return {k: v for k, v in os.environ.items() if k.startswith("FLEET_")}
+    found: Dict[str, str] = {}
+    pid, seen = os.getpid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        env = proc_env(pid)
+        role = env.get("FLEET_ROLE")
+        # <= so the outermost session wins a tie: a child's forged FLEET_PROJECT loses.
+        if role and (not found or RANK.get(role, -1) <= RANK.get(found["FLEET_ROLE"], -1)):
+            found = {k: v for k, v in env.items() if k.startswith("FLEET_")}
+        pid = parent_pid(pid)
+    return found
+
+
 def role_may(cmd: str, roles: Tuple[str, ...]) -> str:
     # No FLEET_ROLE is the user at a shell; any other value not in roles is refused.
-    role = os.environ.get("FLEET_ROLE", "")
+    role = agent_env().get("FLEET_ROLE", "")
     if role and role not in roles:
         sys.exit("fleet: {} is not allowed for FLEET_ROLE={}".format(cmd, role))
     return role
@@ -265,7 +303,7 @@ def role_may(cmd: str, roles: Tuple[str, ...]) -> str:
 
 def checked_tags(tags: List[str]) -> List[str]:
     # The guard reads allow/* tags as grants, so only the lead may write them.
-    if any(t.startswith("allow/") for t in tags) and os.environ.get("FLEET_ROLE") != "lead":
+    if any(t.startswith("allow/") for t in tags) and agent_env().get("FLEET_ROLE") != "lead":
         sys.exit("fleet: only the lead (FLEET_ROLE=lead) sets allow/ tags")
     return [t for t in tags if t]
 
@@ -381,15 +419,14 @@ def has_session(name: str) -> bool:
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
     role = role_may("dispatch", ("lead", "plead"))
+    mine = agent_env()
     settings = args.settings or os.environ.get("FLEET_WORKER_SETTINGS")
     if role:
-        want = os.environ.get("FLEET_WORKER_SETTINGS", "")
+        want = mine.get("FLEET_WORKER_SETTINGS", "")
         real = [os.path.realpath(os.path.expanduser(x)) for x in (settings or "", want)]
         if not (settings and want and real[0] == real[1]):
             sys.exit("fleet: an agent dispatches only with FLEET_WORKER_SETTINGS")
-    if role == "plead" and (
-        args.role != "worker" or args.project != os.environ.get("FLEET_PROJECT")
-    ):
+    if role == "plead" and (args.role != "worker" or args.project != mine.get("FLEET_PROJECT")):
         sys.exit("fleet: a familiar dispatches only workers in its own project")
     folder = os.path.abspath(os.path.expanduser(args.folder))
     if args.step and not args.project:
@@ -457,16 +494,31 @@ def link_target(link: str) -> str:
     return ""
 
 
+def pane_env(target: str) -> Optional[Dict[str, str]]:
+    """Start-time environ of the process in the target pane; None where there is no /proc."""
+    if not Path("/proc/self/environ").exists():
+        return None
+    argv = [tmux(), "display-message", "-p", "-t", target, "#{pane_pid}"]
+    out = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    pid = out.stdout.strip()
+    return proc_env(int(pid)) if out.returncode == 0 and pid.isdigit() else {}
+
+
 def cmd_send(args: argparse.Namespace) -> int:
     role = role_may("send", ("lead", "plead"))
     row = fl.fold_dir("outbox").get(args.row)
-    mine = (row or {}).get("project") == os.environ.get("FLEET_PROJECT")
-    if role == "plead" and not (mine and (row or {}).get("role") == "worker"):
-        sys.exit("fleet: a familiar sends only to workers in its own project")
     target = link_target(str((row or {}).get("link", "")))
     if not target:
         print("fleet: row {} has no tmux link".format(args.row), file=sys.stderr)
         return 1
+    # Rows are written by any session, so check the pane itself, not the row's role or link.
+    pane = pane_env(target) if role else None
+    if pane is not None:
+        mine = pane.get("FLEET_PROJECT") == agent_env().get("FLEET_PROJECT")
+        if role == "plead" and not (pane.get("FLEET_ROLE") == "worker" and mine):
+            sys.exit("fleet: a familiar sends only to workers in its own project")
+        if pane.get("FLEET_ROLE") not in ("worker", "plead"):
+            sys.exit("fleet: {} is not a dispatched worker or familiar".format(target))
     subprocess.run([tmux(), "send-keys", "-t", target, "-l", args.text], check=True)
     subprocess.run([tmux(), "send-keys", "-t", target, "Enter"], check=True)
     return 0
