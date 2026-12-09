@@ -370,6 +370,14 @@ class HookTest(FleetCase):
                 "allow Bash rm x",
             ),
             ({"hook_event_name": "Stop", "last_assistant_message": "All set."}, "done", "All set."),
+            (
+                {
+                    "hook_event_name": "Stop",
+                    "last_assistant_message": "Did x.\n\n**DONE: x works**",
+                },
+                "done",
+                "DONE: x works",
+            ),
             ({"hook_event_name": "SessionEnd"}, "gone", ""),
         ]
         for payload, state, need in cases:

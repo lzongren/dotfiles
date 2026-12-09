@@ -18,6 +18,7 @@ import fleetlib as fl  # noqa: E402
 
 SHELLS = {"sh", "bash", "zsh", "dash"}
 ASK_NOTICES = {"", "permission_prompt"}
+MARKS = ("DONE:", "ASK:", "NEXT:")
 NOTE_MAX = 1500
 MAX_STEPS = 20
 STEP_STATES = ["todo", "busy", "ask", "done", "dropped"]
@@ -39,6 +40,12 @@ def one_line(text: Any, limit: int = 200) -> str:
         if line.strip():
             return line.strip()[:limit]
     return ""
+
+
+def reply_need(text: Any) -> str:
+    lines = [line.strip().strip("*_` ") for line in str(text or "").splitlines()]
+    marked = [line for line in lines if line.startswith(MARKS)]
+    return marked[-1][:200] if marked else one_line(text)
 
 
 def window_cc() -> str:
@@ -108,7 +115,7 @@ def hook_need(data: Dict[str, Any]) -> str:
         return one_line(
             "allow {} {}".format(data.get("tool_name", ""), tool_input.get("command", ""))
         )
-    return one_line(data.get("last_assistant_message") or data.get("last-assistant-message"))
+    return reply_need(data.get("last_assistant_message") or data.get("last-assistant-message"))
 
 
 def hook_row(data: Dict[str, Any], agent: str, cc: Callable[[], str]) -> Optional[fl.Row]:
