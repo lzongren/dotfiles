@@ -344,6 +344,19 @@ def lines(*parts: Any) -> str:
     return "\n".join(str(p) for p in parts if p)
 
 
+def project_tags(proj: fl.Row) -> List[str]:
+    # phase/* and owner/* follow the record: a stale one from an earlier phase or owner goes.
+    keep = [t for t in proj.get("tags") or [] if not t.startswith(("phase/", "owner/"))]
+    keep.append("phase/" + str(proj.get("phase") or "build"))
+    keep.append("owner/" + str(proj.get("owner") or "lead").split(":", 1)[-1])
+    return keep
+
+
+def link_lines(proj: fl.Row) -> List[str]:
+    keys = ("kind", "state", "url")
+    return [" ".join(str(x[k]) for k in keys if x.get(k)) for x in proj.get("links") or []]
+
+
 def push(
     adapter: Adapter,
     tasks: List[OFTask],
@@ -381,9 +394,9 @@ def push(
         spec = Spec(
             pid,
             str(proj.get("title") or pid),
-            lines("fleet:" + pid, proj.get("note")),
+            lines("fleet:" + pid, proj.get("note"), *link_lines(proj)),
             kind="project",
-            tags=list(proj.get("tags") or []),
+            tags=project_tags(proj),
             flagged=bool(proj.get("flagged")),
             status=status,
             folder=str(proj.get("folder") or ""),
@@ -395,11 +408,13 @@ def push(
         shown.add(pid)
         for step in proj.get("steps") or []:
             sstate, key = str(step.get("state") or "todo"), "{}#{}".format(pid, step.get("id"))
+            kind_tag = "kind/" + str(step.get("kind") or "work")
+            tags = [t for t in step.get("tags") or [] if t != kind_tag] + [kind_tag]
             spec = Spec(
                 key,
                 str(step.get("title") or key),
                 lines("fleet:" + key, step.get("need")),
-                tags=list(step.get("tags") or []) + ["fleet-" + sstate],
+                tags=tags + ["fleet-" + sstate],
                 flagged=sstate == "ask",
                 status=sstate if sstate in CLOSED else "active",
                 project=pid,

@@ -77,6 +77,36 @@ A step or project you close in OmniFocus opens again only when the lead changes 
 status after your tick (to reopen with no real change, set `--status hold` then `--status
 active`, or another step state and back).
 
+## Close the loop (v3)
+
+A project tracks its phase (`build` > `review` > `merged` > `deploying` > `monitoring` > `done`),
+up to 10 links (review, pipeline, ticket, chat thread) and its owner (`lead`, or `plead:<name>` for
+a project lead). Steps get a kind and the session of the worker that ran them.
+
+```sh
+fleet project set --id proj:docs --phase review --owner plead:ana
+fleet project link --project proj:docs --url https://example.com/pr/7 --kind pr --state open \
+  --seen 2026-12-09T10:00:00Z
+fleet project step --project proj:docs --id s2 --title "Fix review notes" --kind review-fix
+fleet dispatch --item i --folder ~/src/docs --project proj:docs --step s2 --resume <session> \
+  --text "address the new review comments"
+fleet dispatch --item i --folder ~/src/new --role plead --name lead-docs --settings w.json \
+  --project proj:docs --text-file prompt.md
+```
+
+`project link` upserts by url (`--kind` needed for a new link: `cr pr pipeline ticket slack`).
+`dispatch --resume` runs `claude --resume <session>` with the text as the next turn; with `--step`
+it records the session and folder on the step (a fresh dispatch records its new one) and refuses
+to resume that step in another folder. `--role` sets `FLEET_ROLE` (default `worker`; rows carry it
+as `role`), `--settings` overrides `FLEET_WORKER_SETTINGS` (both resolve against your cwd),
+`--name` is the exact tmux session (an error if it exists), `--folder` is created when missing.
+Give `--text` or `--text-file` (at most 10000 bytes, a tmux limit), not both. Links are never cut:
+a project whose links do not fit in one line is refused.
+
+OmniFocus: project tag `phase/<phase>` (other `phase/*` tags go), `owner/lead` or `owner/<name>`
+for a project lead, step tag `kind/<kind>`, and one note line per link `<kind> <state> <url>`
+above your `answer:` section.
+
 ## Files
 
 | file | role |

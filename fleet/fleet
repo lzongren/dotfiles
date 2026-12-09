@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -20,6 +21,13 @@ ASK_NOTICES = {"", "permission_prompt"}
 NOTE_MAX = 1500
 MAX_STEPS = 20
 STEP_STATES = ["todo", "busy", "ask", "done", "dropped"]
+STEP_KINDS = ["work", "review-fix", "deploy", "monitor", "feedback", "ask"]
+PHASES = ["build", "review", "merged", "deploying", "monitoring", "done"]
+LINK_KINDS = ["cr", "pr", "pipeline", "ticket", "slack"]
+MAX_LINKS = 10
+# tmux refuses a new-session command over about 16 KB.
+TEXT_MAX = 10000
+SET_FIELDS = ("title", "folder", "status", "note", "flagged", "due", "defer", "phase", "owner")
 
 
 def tmux() -> str:
@@ -125,6 +133,7 @@ def hook_row(data: Dict[str, Any], agent: str, cc: Callable[[], str]) -> Optiona
         "item": os.environ.get("FLEET_ITEM", ""),
         "project": os.environ.get("FLEET_PROJECT", ""),
         "step": os.environ.get("FLEET_STEP", ""),
+        "role": os.environ.get("FLEET_ROLE", ""),
         "pid": pid,
         "start": fl.proc_start(pid),
         "at": fl.now(),
@@ -162,6 +171,7 @@ def cmd_row(args: argparse.Namespace) -> int:
             "item": args.item if args.item is not None else os.environ.get("FLEET_ITEM", ""),
             "project": os.environ.get("FLEET_PROJECT", ""),
             "step": os.environ.get("FLEET_STEP", ""),
+            "role": os.environ.get("FLEET_ROLE", ""),
             "pid": args.pid,
             "at": fl.now(),
         },
@@ -244,8 +254,11 @@ def cmd_project_set(args: argparse.Namespace) -> int:
             "defer": "",
             "items": [],
             "steps": [],
+            "phase": "build",
+            "links": [],
+            "owner": "lead",
         }
-        for key in ("title", "folder", "status", "note", "flagged", "due", "defer"):
+        for key in SET_FIELDS:
             if getattr(args, key) is not None:
                 rec[key] = getattr(args, key)
         if args.tag is not None:
@@ -277,6 +290,7 @@ def step_change(pid: str, sid: str, fields: Dict[str, Any]) -> Callable[[Optiona
             if len(steps) >= MAX_STEPS:
                 sys.exit("fleet: project {} has {} steps already".format(old["id"], MAX_STEPS))
             step = {"id": sid, "title": "", "state": "todo", "tags": [], "due": "", "need": ""}
+            step.update(kind="work", session="")
             steps.append(step)
             step["at"] = old["at"] = fl.now()
         else:
@@ -290,11 +304,34 @@ def step_change(pid: str, sid: str, fields: Dict[str, Any]) -> Callable[[Optiona
 
 
 def cmd_project_step(args: argparse.Namespace) -> int:
-    fields = {k: getattr(args, k) for k in ("title", "state", "due", "need")}
+    fields = {k: getattr(args, k) for k in ("title", "state", "due", "need", "kind", "session")}
     fields = {k: v for k, v in fields.items() if v is not None}
     if args.tag is not None:
         fields["tags"] = [t for t in args.tag if t]
     fl.update(fl.projects_path(), args.project, step_change(args.project, args.id, fields))
+    return 0
+
+
+def cmd_project_link(args: argparse.Namespace) -> int:
+    def change(old: Optional[fl.Row]) -> fl.Row:
+        if old is None:
+            sys.exit("fleet: no project {} on this host".format(args.project))
+        links: List[fl.Row] = old.setdefault("links", [])
+        link = next((x for x in links if x.get("url") == args.url), None)
+        if link is None:
+            if args.kind is None:
+                sys.exit("fleet: new link {} needs --kind".format(args.url))
+            if len(links) >= MAX_LINKS:
+                sys.exit("fleet: project {} has {} links already".format(old["id"], MAX_LINKS))
+            link = {"url": args.url, "kind": args.kind, "state": "", "seen": ""}
+            links.append(link)
+        for key in ("kind", "state", "seen"):
+            if getattr(args, key) is not None:
+                link[key] = getattr(args, key)
+        old["at"] = fl.now()
+        return fit(old)
+
+    fl.update(fl.projects_path(), args.project, change)
     return 0
 
 
@@ -317,36 +354,52 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         proj = fl.fold(fl.read(fl.projects_path())).get(args.project)
         if proj is None:
             sys.exit("fleet: no project {} on this host".format(args.project))
-        if args.step and not any(s.get("id") == args.step for s in proj.get("steps") or []):
+        step = next((s for s in proj.get("steps") or [] if s.get("id") == args.step), None)
+        if args.step and step is None:
             sys.exit("fleet: no step {} in {}".format(args.step, args.project))
-    sid = str(uuid.uuid4())
-    base = "cc-" + re.sub(r"[.:]", "_", os.path.basename(folder.rstrip("/")) or "root")
-    name, n = base, 2
-    while has_session(name):
-        name, n = "{}-{}".format(base, n), n + 1
+        # Claude keeps sessions per folder: a resume elsewhere finds no conversation.
+        ran = (step or {}).get("folder")
+        if args.resume and ran and ran != folder:
+            sys.exit("fleet: step {} ran in {}; resume there".format(args.step, ran))
+    if args.name and has_session(args.name):
+        sys.exit("fleet: tmux session {} exists".format(args.name))
+    text = args.text
+    if args.text_file is not None:
+        try:
+            text = Path(args.text_file).read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            sys.exit("fleet: cannot read --text-file: {}".format(exc))
+    if len(text.encode()) > TEXT_MAX:
+        sys.exit("fleet: prompt is over {} bytes (tmux limit)".format(TEXT_MAX))
+    os.makedirs(folder, exist_ok=True)
+    name = args.name
+    if not name:
+        base = "cc-" + re.sub(r"[.:]", "_", os.path.basename(folder.rstrip("/")) or "root")
+        name, n = base, 2
+        while has_session(name):
+            name, n = "{}-{}".format(base, n), n + 1
+    sid = args.resume or str(uuid.uuid4())
     claude = os.environ.get("FLEET_CLAUDE", "claude")
     argv = [tmux(), "new-session", "-d", "-s", name, "-c", folder, "-e"]
-    argv += ["FLEET_ITEM=" + args.item]
+    argv += ["FLEET_ITEM=" + args.item, "-e", "FLEET_ROLE=" + args.role]
     if args.project:
         argv += ["-e", "FLEET_PROJECT=" + args.project]
     if args.step:
         argv += ["-e", "FLEET_STEP=" + args.step]
-    argv += ["--", claude, "--session-id", sid, "-n", name]
-    if os.environ.get("FLEET_WORKER_SETTINGS"):
-        argv += ["--settings", os.environ["FLEET_WORKER_SETTINGS"]]
+    argv += ["--", claude, "--resume" if args.resume else "--session-id", sid, "-n", name]
+    settings = args.settings or os.environ.get("FLEET_WORKER_SETTINGS")
+    if settings:
+        argv += ["--settings", os.path.abspath(os.path.expanduser(settings))]
     # "--" so a task text that starts with "-" is the prompt, not a claude flag.
-    argv += ["--", args.text]
+    argv += ["--", text]
     subprocess.run(argv, check=True, stdin=subprocess.DEVNULL)
     item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
     item.update(state="dispatched", folder=folder, at=fl.now())
-    item.setdefault("text", args.text)
+    item.setdefault("text", text)
     fl.append(fl.inbox_path(), item)
     if args.step:
-        fl.update(
-            fl.projects_path(),
-            args.project,
-            step_change(args.project, args.step, {"state": "busy"}),
-        )
+        fields = {"state": "busy", "session": sid, "folder": folder}
+        fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     print(sid)
     return 0
 
@@ -402,6 +455,18 @@ def step_id(text: str) -> str:
     return text
 
 
+def owner(text: str) -> str:
+    if not re.match(r"^(lead|plead:[^\s:/]+)$", text):
+        raise ValueError(text)
+    return text
+
+
+def tmux_name(text: str) -> str:
+    if not re.match(r"^[^.:\s]+$", text):
+        raise ValueError(text)
+    return text
+
+
 def project_parser(sub: Any) -> None:
     what = sub.add_parser("project", help="create or change a project record").add_subparsers(
         dest="what"
@@ -420,6 +485,8 @@ def project_parser(sub: Any) -> None:
     p.add_argument("--due", type=day)
     p.add_argument("--defer", type=day)
     p.add_argument("--item", action="append", default=[])
+    p.add_argument("--phase", choices=PHASES)
+    p.add_argument("--owner", type=owner)
     p.set_defaults(fn=cmd_project_set, flagged=None)
 
     p = what.add_parser("step", help="add or change a project step")
@@ -430,7 +497,17 @@ def project_parser(sub: Any) -> None:
     p.add_argument("--tag", action="append")
     p.add_argument("--due", type=day)
     p.add_argument("--need")
+    p.add_argument("--kind", choices=STEP_KINDS)
+    p.add_argument("--session")
     p.set_defaults(fn=cmd_project_step)
+
+    p = what.add_parser("link", help="add or change a project link, by url")
+    p.add_argument("--project", required=True, type=project_id)
+    p.add_argument("--url", required=True)
+    p.add_argument("--kind", choices=LINK_KINDS)
+    p.add_argument("--state")
+    p.add_argument("--seen")
+    p.set_defaults(fn=cmd_project_link)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -475,9 +552,15 @@ def parser() -> argparse.ArgumentParser:
     p = sub.add_parser("dispatch", help="start a worker in tmux")
     p.add_argument("--item", required=True)
     p.add_argument("--folder", required=True)
-    p.add_argument("--text", required=True)
+    text = p.add_mutually_exclusive_group(required=True)
+    text.add_argument("--text")
+    text.add_argument("--text-file")
     p.add_argument("--project", type=project_id)
     p.add_argument("--step", type=step_id)
+    p.add_argument("--resume", metavar="SESSION")
+    p.add_argument("--role", default="worker", choices=["worker", "plead"])
+    p.add_argument("--settings", metavar="PATH")
+    p.add_argument("--name", type=tmux_name)
     p.set_defaults(fn=cmd_dispatch)
 
     project_parser(sub)
