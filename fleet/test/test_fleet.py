@@ -135,6 +135,8 @@ class LibTest(FleetCase):
         self.assertTrue(fl.compact(path))
         ids = [r["id"] for r in fl.read(path)]
         self.assertEqual(sorted(ids), ["new", "r0", "r1", "r2", "r3", "r4"])
+        (copy,) = (path.parent.parent / "archive" / path.parent.name).glob(path.name + ".*")
+        self.assertEqual(len(list(fl.read(copy))), 522)
         self.assertFalse(fl.compact(path))
 
     def test_two_processes_append_without_loss(self) -> None:

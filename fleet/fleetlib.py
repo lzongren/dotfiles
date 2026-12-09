@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -146,6 +147,11 @@ def compact(path: Path, over: int = COMPACT_OVER) -> bool:
         rows = list(read(path))
         if len(rows) <= over:
             return False
+        # Folding drops history that metrics need, so keep the full file first.
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archive = path.parent.parent / "archive" / path.parent.name
+        archive.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(path), str(archive / "{}.{}".format(path.name, stamp)))
         cutoff = datetime.now(timezone.utc) - GONE_TTL
         keep = [r for r in fold(iter(rows)).values() if not _expired(r, cutoff)]
         tmp = path.with_name(path.name + ".tmp")
