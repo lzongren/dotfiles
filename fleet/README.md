@@ -26,10 +26,11 @@ fleet/install.sh --dry-run   # show what it would change
 fleet/install.sh
 ```
 
-It links `fleet` into `~/.local/bin`, prints how to load `claude-plugin/`, sets Codex
-`notify` if `config.toml` has none, and on macOS adds a launchd job for `of-sync` and a
-`devbox sync` for `~/fleet`. The first `of-sync` run asks for permission to control
-OmniFocus.
+It links `fleet` into `~/.local/bin`, adds `claude-plugin/` to `env.CLAUDE_CODE_PLUGIN_DIRS`
+in `~/.claude/settings.json` (backup `settings.json.before-fleet`; invalid JSON is left as
+is), sets Codex `notify` if `config.toml` has none, and on macOS adds a launchd job for
+`of-sync` and a `devbox sync` for `~/fleet`. The first `of-sync` run asks for permission
+to control OmniFocus.
 
 Host label: `FLEET_HOST`, else the first line of `~/.config/fleet/host`, else the short
 hostname. Folder: `FLEET_DIR`, default `~/fleet`.
@@ -51,7 +52,7 @@ hostname. Folder: `FLEET_DIR`, default `~/fleet`.
 | file | role |
 |---|---|
 | `fleet` | CLI |
-| `fleetlib.py` | append, fold, compact, host and folder lookup |
+| `fleetlib.py` | append, fold, compact, host and folder lookup, plugin registration |
 | `of-sync` | OmniFocus mirror and read-back, Omni Automation script inline |
 | `claude-plugin/` | Claude Code plugin with the command hooks |
 | `install.sh` | per-host setup |

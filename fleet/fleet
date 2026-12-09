@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import fleetlib as fl  # noqa: E402
 
 SHELLS = {"sh", "bash", "zsh", "dash"}
-ASK_NOTICES = {"", "permission_prompt", "idle_prompt"}
+ASK_NOTICES = {"", "permission_prompt"}
 
 
 def tmux() -> str:

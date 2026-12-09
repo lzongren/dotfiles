@@ -152,6 +152,82 @@ class LibTest(FleetCase):
             self.assertEqual(fl.host(), "laptop")
 
 
+class PluginTest(FleetCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.settings = self.root / "home/.claude/settings.json"
+        self.backup = Path(str(self.settings) + ".before-fleet")
+        self.plugin = str(HERE / "claude-plugin")
+
+    def register(self, dry: bool = False) -> int:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return fl.register_plugin(self.settings, self.plugin, dry)
+
+    def test_fresh_file_is_created_private(self) -> None:
+        self.assertEqual(self.register(), 0)
+        self.assertEqual(
+            json.loads(self.settings.read_text()), {"env": {fl.PLUGIN_DIRS: self.plugin}}
+        )
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.backup.exists())
+
+    def test_appends_keeping_order_and_backs_up_once(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        old = (
+            '{"model": "m", "env": {"A": "1", "%s": "/p1:/p2", "B": "2"}, "z": [1]}'
+            % fl.PLUGIN_DIRS
+        )
+        self.settings.write_text(old)
+        self.assertEqual(self.register(), 0)
+        data = json.loads(self.settings.read_text())
+        self.assertEqual(list(data), ["model", "env", "z"])
+        self.assertEqual(list(data["env"]), ["A", fl.PLUGIN_DIRS, "B"])
+        self.assertEqual(data["env"][fl.PLUGIN_DIRS], "/p1:/p2:" + self.plugin)
+        self.assertEqual(
+            (self.backup.read_text(), self.backup.stat().st_mode & 0o777), (old, 0o600)
+        )
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o600)
+
+        after = self.settings.read_bytes()
+        self.assertEqual(self.register(), 0)
+        self.assertEqual(self.settings.read_bytes(), after)
+        self.assertEqual(self.backup.read_text(), old)
+        self.assertEqual(
+            sorted(p.name for p in self.settings.parent.iterdir()),
+            ["settings.json", "settings.json.before-fleet"],
+        )
+
+    def test_invalid_json_and_dry_run_change_nothing(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        for text, dry, code in (("{oops", False, 1), ('{"env": []}', False, 1), ("{}", True, 0)):
+            with self.subTest(text=text):
+                self.settings.write_text(text)
+                self.assertEqual(self.register(dry), code)
+                self.assertEqual(self.settings.read_text(), text)
+                self.assertFalse(self.backup.exists())
+
+    def test_symlinked_settings_stays_a_link(self) -> None:
+        real = self.root / "dotfiles-settings.json"
+        real.write_text("{}")
+        self.settings.parent.mkdir(parents=True)
+        self.settings.symlink_to(real)
+        self.assertEqual(self.register(), 0)
+        self.assertTrue(self.settings.is_symlink())
+        self.assertIn(self.plugin, real.read_text())
+
+    def test_install_dry_run_prints_the_change_only(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text("{}")
+        env = dict(os.environ, HOME=str(self.root / "home"), CODEX_HOME=str(self.root / "none"))
+        argv = [str(HERE / "install.sh"), "--dry-run"]
+        done = subprocess.run(argv, env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        want = "+ set env.{}={} in {}".format(fl.PLUGIN_DIRS, self.plugin, self.settings)
+        self.assertIn(want, done.stdout.splitlines())
+        self.assertNotIn("load the hooks plugin", done.stdout)
+        self.assertEqual(self.settings.read_text(), "{}")
+
+
 class HookTest(FleetCase):
     def hook(self, payload: Dict[str, Any], **env: str) -> fl.Row:
         payload = dict({"session_id": "s1", "cwd": "/w/proj"}, **payload)
@@ -231,6 +307,11 @@ class HookTest(FleetCase):
 
                 self.assertEqual(cli.hook_state({"hook_event_name": "Stop"}, cc), state)
                 self.assertEqual(len(read), reads)
+
+    def test_idle_notice_leaves_the_row_alone(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        idle = {"hook_event_name": "Notification", "notification_type": "idle_prompt"}
+        self.assertIsNone(cli.hook_state(idle, lambda: ""))
 
     def test_hook_takes_under_a_second(self) -> None:
         payload = json.dumps({"session_id": "s1", "cwd": "/w", "hook_event_name": "Stop"})
@@ -399,9 +480,11 @@ class FakeAdapter:
         return [self.ofs.OFTask(**vars(t)) for t in self.tasks.values()]
 
     def upsert(self, key: str, name: str, note: str, tag: str, flagged: bool, project: str) -> str:
-        for task in self.tasks.values():
-            if self.ofs.note_key(task.note) == key and not task.completed:
-                break
+        same = [t for t in self.tasks.values() if self.ofs.note_key(t.note) == key]
+        if same:
+            task = next((t for t in same if not t.completed), same[0])
+            if task.completed:
+                task.completed, task.done_at, task.note = False, "", note
         else:
             task = self.ofs.OFTask(id="t{}".format(len(self.tasks) + 1), name=name, note=note)
             task.project = project
@@ -411,7 +494,10 @@ class FakeAdapter:
         return str(task.id)
 
     def complete(self, of_id: str) -> None:
-        self.tasks[of_id].completed = True
+        self.tick(self.tasks[of_id], fl.now())
+
+    def tick(self, task: Any, at: str) -> None:
+        task.completed, task.done_at = True, at
 
 
 class OfSyncTest(FleetCase):
@@ -458,7 +544,7 @@ class OfSyncTest(FleetCase):
         self.assertEqual(len(self.of.tasks), 3)
 
         self.task("a").note += "\nanswer: use the second"
-        self.task("b").completed = True
+        self.of.tick(self.task("b"), "2026-01-01T00:00:00Z")
         new = self.ofs.OFTask(id="u1", name="Write the report", note="by Friday", tags=["agent"])
         self.of.tasks["u1"] = new
         first = self.sync()
@@ -466,7 +552,7 @@ class OfSyncTest(FleetCase):
             sorted((i["id"], i["kind"], i["row"], i["text"]) for i in first),
             [
                 ("answer:a:1", "answer", "a", "use the second"),
-                ("of:t2", "complete", "b", "[busy] b"),
+                ("of:t2:2026-01-01T00:00:00Z", "complete", "b", "[busy] b"),
                 ("of:u1", "task", "", "Write the report\nby Friday"),
             ],
         )
@@ -493,6 +579,86 @@ class OfSyncTest(FleetCase):
             with self.assertRaises(RuntimeError):
                 self.sync()
         self.assertEqual(self.sync(), [])
+
+    def test_lead_item_leaving_new_completes_its_task_silently(self) -> None:
+        fl.append(fl.inbox_path(), {"id": "slack:C:1", "state": "new", "text": "triage me"})
+        self.sync()
+        fl.append(fl.inbox_path(), {"id": "slack:C:1", "state": "dispatched", "text": ""})
+        self.assertEqual(self.sync(), [])
+        self.assertTrue(self.task("slack:C:1").completed)
+        self.assertEqual(self.sync(), [])
+
+    def test_state_drops_gone_keys_and_never_reemits(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "ask", "need": "?", "at": "2026-01-01T00:00:00Z"})
+        self.sync()
+        self.task("a").note += "\nanswer: yes"
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-02T00:00:00Z")
+        sent = self.sync()
+        self.assertEqual([i["kind"] for i in sent], ["answer", "complete"])
+        kept = {"answers": {"a": ["yes"]}, "closed": {"a": "2026-01-01T00:00:00Z"}}
+        self.assertEqual(json.loads(self.state.read_text()), kept)
+        self.state.write_text(json.dumps(dict(kept, sent=["x"], answers={"a": ["yes"], "old": []})))
+        self.assertEqual(self.sync(), sent)
+        self.assertEqual(json.loads(self.state.read_text()), kept)
+
+        out.write_text("")
+        self.assertEqual(self.sync(), sent)
+        self.assertEqual(json.loads(self.state.read_text()), {"answers": {}, "closed": {}})
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2026-01-03T00:00:00Z"})
+        self.assertEqual(self.sync(), sent)
+        fl.append(out, {"id": "a", "state": "ask", "need": "", "at": "2026-01-04T00:00:00Z"})
+        self.assertEqual(self.sync(), sent)
+        self.assertFalse(self.task("a").completed)
+
+    def test_active_again_reopens_completed_task_once(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2026-01-01T00:00:00Z"})
+        self.sync()
+        fl.append(out, {"id": "a", "state": "gone", "need": "", "at": "2026-01-01T00:00:01Z"})
+        self.sync()
+        self.assertTrue(self.task("a").completed)
+        fl.append(out, {"id": "a", "state": "busy", "need": "go", "at": "2999-01-01T00:00:00Z"})
+        for _ in range(2):
+            self.assertEqual(self.sync(), [])
+        task = self.task("a")
+        self.assertEqual((task.id, task.completed, task.name), ("t1", False, "[busy] go"))
+        self.assertEqual(len(self.of.tasks), 1)
+
+        self.of.tick(task, "2999-01-01T00:00:05Z")
+        first = self.sync()
+        self.assertEqual(
+            [(i["id"], i["kind"]) for i in first], [("of:t1:2999-01-01T00:00:05Z", "complete")]
+        )
+        for rstate in ("done", "wait"):
+            fl.append(out, {"id": "a", "state": rstate, "need": "", "at": "2999-01-01T00:00:09Z"})
+            self.assertEqual(self.sync(), first)
+            self.assertTrue(task.completed)
+        fl.append(out, {"id": "a", "state": "ask", "need": "", "at": "2999-01-01T00:00:20Z"})
+        self.sync()
+        self.assertFalse(task.completed)
+        self.of.tick(task, "2999-01-01T00:00:30Z")
+        seen = len(first)
+        self.assertEqual([i["id"] for i in self.sync()][seen:], ["of:t1:2999-01-01T00:00:30Z"])
+        self.assertEqual(len(self.of.tasks), 1)
+
+    def test_tick_counts_when_the_row_moved_or_the_mac_clock_is_behind(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "ask", "need": "", "at": "2026-01-01T00:00:05Z"})
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-01T00:00:03Z")
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2026-01-01T00:00:30Z"})
+        self.assertEqual([i["kind"] for i in self.sync()], ["complete"])
+        self.assertTrue(self.task("a").completed)
+
+    def test_ticks_made_under_the_old_state_file_are_not_sent_again(self) -> None:
+        fl.append(fl.outbox_path(), {"id": "a", "state": "ask", "need": ""})
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-01T00:00:03Z")
+        self.state.write_text(json.dumps({"sent": ["of:t1"], "closed": {}}))
+        self.assertEqual(self.sync(), [])
+        self.assertNotIn("legacy", json.loads(self.state.read_text()))
 
     def test_osascript_timeout_is_logged_error(self) -> None:
         late = subprocess.TimeoutExpired(["osascript"], 30)

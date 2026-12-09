@@ -30,9 +30,9 @@ write() {
 run mkdir -p "$BIN" "${FLEET_DIR:-$HOME/fleet}"
 run ln -sfn "$HERE/fleet" "$BIN/fleet"
 
-echo "Claude Code: load the hooks plugin with one of"
-echo "  claude --plugin-dir $HERE/claude-plugin"
-echo "  add $HERE/claude-plugin to env.CLAUDE_CODE_PLUGIN_DIRS (':'-separated) in ~/.claude/settings.json"
+python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleetlib, pathlib
+sys.exit(fleetlib.register_plugin(pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4] == "true"))' \
+  "$HERE" "$HOME/.claude/settings.json" "$HERE/claude-plugin" "$DRY"
 
 if [ -f "$CODEX_CONFIG" ] && grep -q '^notify[[:space:]]*=' "$CODEX_CONFIG"; then
   echo "Codex: notify already set in $CODEX_CONFIG, left as is"

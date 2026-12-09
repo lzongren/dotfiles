@@ -5,6 +5,8 @@ import json
 import os
 import socket
 import subprocess
+import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence
@@ -14,6 +16,7 @@ Row = Dict[str, Any]
 MAX_LINE = 4000
 COMPACT_OVER = 500
 GONE_TTL = timedelta(hours=24)
+PLUGIN_DIRS = "CLAUDE_CODE_PLUGIN_DIRS"
 
 
 def now() -> str:
@@ -162,3 +165,50 @@ def alive(pid: int, start: str = "") -> bool:
         return False
     seen = proc_start(pid) if start else ""
     return not seen or seen == start
+
+
+def register_plugin(settings: Path, plugin: str, dry: bool = False) -> int:
+    # Resolve first: a settings.json symlinked into a dotfiles repo must stay a symlink.
+    target = Path(os.path.realpath(str(settings)))
+    try:
+        raw: Optional[bytes] = target.read_bytes()
+    except FileNotFoundError:
+        raw = None
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw is not None else {}
+    except ValueError as exc:
+        print(
+            "Claude Code: {} is not valid JSON ({}), left as is".format(settings, exc),
+            file=sys.stderr,
+        )
+        return 1
+    env = data.get("env", {}) if isinstance(data, dict) else None
+    if not isinstance(env, dict) or not isinstance(env.get(PLUGIN_DIRS, ""), str):
+        print(
+            "Claude Code: {} has no string env.{}, left as is".format(settings, PLUGIN_DIRS),
+            file=sys.stderr,
+        )
+        return 1
+    parts = [d for d in env.get(PLUGIN_DIRS, "").split(":") if d]
+    if plugin in parts:
+        print("Claude Code: {} already in env.{}".format(plugin, PLUGIN_DIRS))
+        return 0
+    data["env"] = dict(env, **{PLUGIN_DIRS: ":".join(parts + [plugin])})
+    if dry:
+        print("+ set env.{}={} in {}".format(PLUGIN_DIRS, data["env"][PLUGIN_DIRS], settings))
+        return 0
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if raw is not None:
+        try:
+            fd = os.open(str(target) + ".before-fleet", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=target.name + ".")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, str(target))
+    print("Claude Code: added {} to env.{} in {}".format(plugin, PLUGIN_DIRS, settings))
+    return 0

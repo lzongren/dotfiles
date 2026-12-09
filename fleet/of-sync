@@ -8,7 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Set
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
@@ -39,6 +39,7 @@ OMNI_JS = r"""
     }).map(function (t) {
       return {
         id: t.id.primaryKey, name: t.name, note: t.note || "", completed: t.completed,
+        done_at: t.completionDate ? t.completionDate.toISOString().slice(0, 19) + "Z" : "",
         flagged: t.flagged, tags: t.tags.map(function (g) { return g.name; }),
         project: t.containingProject ? t.containingProject.name : ""
       };
@@ -49,7 +50,12 @@ OMNI_JS = r"""
     if (done && !done.completed) { done.markComplete(); }
     return "";
   }
-  var t = flattenedTasks.find(function (x) { return key(x) === req.key && !x.completed; });
+  var t = flattenedTasks.find(function (x) { return key(x) === req.key && !x.completed; }) ||
+    flattenedTasks.find(function (x) { return key(x) === req.key; });
+  if (t && t.completed) {
+    t.markIncomplete();
+    t.note = req.note;
+  }
   if (!t) {
     var where = inbox.ending;
     if (req.project) {
@@ -75,6 +81,7 @@ class OFTask:
     name: str
     note: str = ""
     completed: bool = False
+    done_at: str = ""
     flagged: bool = False
     tags: List[str] = field(default_factory=list)
     project: str = ""
@@ -130,92 +137,122 @@ def note_answer(note: str) -> str:
     return found.group(1).strip() if found else ""
 
 
-def load_state(path: Path) -> Dict[str, Any]:
+def load_state(path: Path, live: Dict[str, str]) -> Dict[str, Any]:
     try:
-        state: Dict[str, Any] = json.loads(path.read_text())
+        old: Dict[str, Any] = json.loads(path.read_text())
     except (OSError, ValueError):
-        state = {}
-    state.setdefault("sent", [])
-    state.setdefault("answers", {})
-    state.setdefault("closed", [])
-    return state
+        old = {}
+    answers = {k: v for k, v in old.get("answers", {}).items() if k in live}
+    closed = {k: v for k, v in old.get("closed", {}).items() if k in live}
+    return {"answers": answers, "closed": closed, "legacy": "sent" in old}
 
 
 def save_state(path: Path, state: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(state, indent=1, sort_keys=True))
+    keep = {k: v for k, v in state.items() if k != "legacy"}
+    tmp.write_text(json.dumps(keep, indent=1, sort_keys=True))
     os.replace(str(tmp), str(path))
 
 
-def emit(state: Dict[str, Any], item_id: str, kind: str, text: str, row: str = "") -> None:
-    if item_id in state["sent"]:
+def emit(sent: Set[str], item_id: str, kind: str, text: str, row: str = "") -> None:
+    if item_id in sent:
         return
     item = {"v": 1, "id": item_id, "source": "omnifocus", "kind": kind, "state": "new"}
     item.update(text=text, folder="", row=row, ref="", at=fl.now())
     fl.append(fl.fleet_dir() / "inbox" / MAC_INBOX, item)
-    state["sent"].append(item_id)
+    sent.add(item_id)
 
 
-def read_back(tasks: List[OFTask], state: Dict[str, Any]) -> None:
+def read_back(
+    tasks: List[OFTask], state: Dict[str, Any], live: Dict[str, str], sent: Set[str]
+) -> None:
     for task in tasks:
         key = note_key(task.note)
         if not key:
             if NEW_TAG in task.tags and not task.completed:
-                emit(state, "of:" + task.id, "task", (task.name + "\n" + task.note).strip())
+                emit(sent, "of:" + task.id, "task", (task.name + "\n" + task.note).strip())
+            continue
+        if key not in live:
             continue
         if task.completed:
-            if key not in state["closed"]:
-                emit(state, "of:" + task.id, "complete", task.name, row=key)
+            if key not in state["closed"] and state.get("legacy"):
+                state["closed"][key] = live[key]
+            elif key not in state["closed"]:
+                item_id = "of:{}:{}".format(task.id, task.done_at)
+                emit(sent, item_id, "complete", task.name, row=key)
+                state["closed"][key] = live[key]
             continue
         answer = note_answer(task.note)
         said: List[str] = state["answers"].setdefault(key, [])
         if answer and (not said or said[-1] != answer):
             said.append(answer)
-            emit(state, "answer:{}:{}".format(key, len(said)), "answer", answer, row=key)
+            emit(sent, "answer:{}:{}".format(key, len(said)), "answer", answer, row=key)
 
 
-def push(adapter: Adapter, tasks: List[OFTask], state: Dict[str, Any]) -> None:
+def close(adapter: Adapter, state: Dict[str, Any], key: str, task: OFTask) -> None:
+    # Record first: a timeout after OmniFocus ticked it must not read back as a user 'complete'.
+    state["closed"].setdefault(key, "")
+    adapter.complete(task.id)
+
+
+def push(
+    adapter: Adapter,
+    tasks: List[OFTask],
+    state: Dict[str, Any],
+    rows: Dict[str, fl.Row],
+    items: Dict[str, fl.Row],
+) -> None:
     open_last = sorted(tasks, key=lambda t: not t.completed)
     by_key = {note_key(t.note): t for t in open_last if note_key(t.note)}
-    for key, row in fl.fold_dir("outbox").items():
+    for key, row in rows.items():
         task = by_key.get(key)
         rstate = str(row.get("state", ""))
         if rstate == "gone":
             if task is not None and not task.completed:
-                # Record first: a timeout after OmniFocus ticked it must not read back as
-                # a user 'complete'.
-                if key not in state["closed"]:
-                    state["closed"].append(key)
-                adapter.complete(task.id)
+                close(adapter, state, key, task)
             continue
         if task is not None and task.completed:
-            continue
+            # The baseline is the row's 'at' when the tick was read: done_at is the Mac's clock.
+            if rstate not in ("busy", "ask") or str(row.get("at", "")) <= state["closed"][key]:
+                continue
+            del state["closed"][key]
+            task = None
         folder = os.path.basename(str(row.get("folder", "")).rstrip("/"))
         name = " ".join(s for s in ("[{}]".format(rstate), folder, row.get("need", "")) if s)
         tag, flagged = "fleet-" + rstate, rstate == "ask"
         if task is None or (task.name, tag in task.tags, task.flagged) != (name, True, flagged):
             adapter.upsert(key, name, "fleet:" + key, tag, flagged, PROJECT)
-    for path in sorted((fl.fleet_dir() / "inbox").glob("*.jsonl")):
-        if path.name == MAC_INBOX:
+    for key, item in items.items():
+        if key.startswith("of:"):
             continue
-        for key, item in fl.fold(fl.read(path)).items():
-            if item.get("state") != "new" or key in by_key or key.startswith("of:"):
-                continue
+        task = by_key.get(key)
+        if item.get("state") != "new":
+            if task is not None and not task.completed:
+                close(adapter, state, key, task)
+        elif task is None:
             text = str(item.get("text", ""))
             first = next((s.strip() for s in text.splitlines() if s.strip()), key)
             adapter.upsert(key, first[:200], "fleet:{}\n{}".format(key, text), "", False, "")
 
 
 def sync(adapter: Adapter, state_path: Path) -> None:
-    state = load_state(state_path)
+    inbox = fl.fleet_dir() / "inbox"
+    rows = fl.fold_dir("outbox")
+    items: Dict[str, fl.Row] = {}
+    for path in sorted(inbox.glob("*.jsonl")):
+        if path.name != MAC_INBOX:
+            items.update(fl.fold(fl.read(path)))
+    live = {k: str(r.get("at", "")) for k, r in dict(items, **rows).items()}
+    state = load_state(state_path, live)
+    sent = {r["id"] for r in fl.read(inbox / MAC_INBOX)}
     tasks = adapter.list_tasks()
     try:
-        read_back(tasks, state)
-        push(adapter, tasks, state)
+        read_back(tasks, state, live, sent)
+        push(adapter, tasks, state, rows, items)
     finally:
         save_state(state_path, state)
-    fl.compact(fl.fleet_dir() / "inbox" / MAC_INBOX)
+    fl.compact(inbox / MAC_INBOX)
 
 
 def main() -> int:
