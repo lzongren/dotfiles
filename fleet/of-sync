@@ -361,6 +361,12 @@ def link_lines(proj: fl.Row) -> List[str]:
     return [" ".join(str(x[k]) for k in keys if x.get(k)) for x in proj.get("links") or []]
 
 
+def step_lines(step: fl.Row) -> List[str]:
+    # One line each, so a rec that says "answer:" is not read back as the user's answer.
+    keys = (("rec", "rec"), ("waiting_on", "waiting on"))
+    return ["{}: {}".format(k, " ".join(str(step[f]).split())) for f, k in keys if step.get(f)]
+
+
 def push(
     adapter: Adapter,
     tasks: List[OFTask],
@@ -417,7 +423,7 @@ def push(
             spec = Spec(
                 key,
                 str(step.get("title") or key),
-                lines("fleet:" + key, step.get("need")),
+                lines("fleet:" + key, step.get("need"), *step_lines(step)),
                 tags=tags + ["fleet-" + sstate],
                 flagged=sstate == "ask",
                 status=sstate if sstate in CLOSED else "active",

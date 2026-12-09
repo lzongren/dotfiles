@@ -51,6 +51,10 @@ def projects_path() -> Path:
     return fleet_dir() / "projects" / (host() + ".jsonl")
 
 
+def asks_path() -> Path:
+    return fleet_dir() / "asks" / (host() + ".jsonl")
+
+
 def encode(row: Row) -> bytes:
     row = dict(row)
     while True:

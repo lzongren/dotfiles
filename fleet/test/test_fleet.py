@@ -836,6 +836,234 @@ class ProjectTest(FleetCase):
         claude = json.loads((self.root / "claude.json").read_text())
         self.assertIn(os.path.expanduser("~/w.json"), claude)
 
+    def ask(self, *argv: str, at: str, host: str = "hosta") -> str:
+        cli = load_script("fleet_cli", "fleet")
+        out = io.StringIO()
+        with mock.patch.object(fl, "now", return_value=at), mock.patch.dict(
+            os.environ, {"FLEET_HOST": host}
+        ), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["ask"] + list(argv)), 0)
+        return out.getvalue()
+
+    def test_step_rec_answer_and_waiting_on_round_trip(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["project", "step", "--project", "proj:a", "--id", "s1"]
+        self.ok(*step, "--title", "T", "--rec", "take B", "--waiting-on", "user")
+        self.ok(*step, "--state", "done", "--answer", "B it is", "--waiting-on", "lead")
+        self.assertEqual(self.fleet(*step, "--waiting-on", "two words").returncode, 2)
+        (got,) = json.loads(self.fleet("projects", "--json").stdout)[0]["steps"]
+        self.assertEqual(
+            (got["rec"], got["answer"], got["waiting_on"], got["state"]),
+            ("take B", "B it is", "lead", "done"),
+        )
+        cli = load_script("fleet_cli", "fleet")
+        cli.main(step + ["--rec", "r" * 5000, "--answer", "a" * 5000])
+        line = fl.projects_path().read_bytes().splitlines()[-1]
+        self.assertLess(len(line) + 1, fl.MAX_LINE)
+
+    def test_ask_refusals_write_nothing(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        first = ["--project", "proj:a", "--step", "q1", "--question", "Ship it now?", "--rec", "y"]
+        self.ask(*first, at="2026-12-01T10:00:00Z")
+        lines = fl.projects_path().read_bytes()
+        base = ["ask", "--project", "proj:a", "--step", "q2"]
+        for argv, why in (
+            (["--question", "  ", "--rec", "r"], "non-empty --question"),
+            (["--question", "q" * 601, "--rec", "r"], "over 600 characters"),
+            (["--question", "Why?", "--rec", " "], "non-empty --rec"),
+            (["--question", " ship  IT, now! ", "--rec", "r"], "step q1 asks this already"),
+        ):
+            with self.subTest(why=why):
+                done = self.fleet(*(base + argv))
+                self.assertEqual(done.returncode, 2)
+                self.assertEqual(len(done.stderr.splitlines()), 1)
+                self.assertIn(why, done.stderr)
+        self.assertEqual(fl.projects_path().read_bytes(), lines)
+        self.assertEqual(len(fl.asks_path().read_text().splitlines()), 1)
+
+    def test_ask_writes_step_and_asks_file_and_prints_the_post_line(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.fleet("project", "set", "--id", "proj:b", "--title", "B", env={"FLEET_HOST": "hostb"})
+        out = ""
+        for n in range(6):
+            pid, host = ("proj:b", "hostb") if n % 2 else ("proj:a", "hosta")
+            argv = ["--project", pid, "--step", "q{}".format(n), "--question", "Q {}?".format(n)]
+            argv += ["--rec", "R {}".format(n), "--link", "https://x/{}".format(n)]
+            out = self.ask(*argv, at="2026-12-01T10:00:0{}Z".format(n), host=host)
+        line = "ASK proj:{1}#q{0}: Q {0}? (rec: R {0}) https://x/{0}"
+        shown = [line.format(n, "ab"[n % 2]) for n in range(1, 6)]
+        stamps = ["2026-12-01T10:00:0{}Z ".format(n) for n in range(1, 6)]
+        self.assertEqual(out.splitlines(), [a + b for a, b in zip(stamps, shown)] + shown[-1:])
+        row = next(fl.read(fl.asks_path()))
+        keys = ["at", "project", "step", "question", "rec", "link"]
+        self.assertEqual(
+            [row[k] for k in keys],
+            ["2026-12-01T10:00:00Z", "proj:a", "q0", "Q 0?", "R 0", "https://x/0"],
+        )
+        step = self.project()["steps"][0]
+        keys = ["id", "title", "kind", "state", "waiting_on", "need", "rec"]
+        self.assertEqual(
+            [step[k] for k in keys], ["q0", "Q 0?", "ask", "ask", "user", "Q 0?", "R 0"]
+        )
+
+    def test_ask_reword_check(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "set", "--id", "proj:c", "--title", "C")
+        at = "2026-12-01T10:00:00Z"
+        self.ask(
+            "--project",
+            "proj:a",
+            "--step",
+            "q1",
+            "--question",
+            "Merge the PR?",
+            "--rec",
+            "y",
+            at=at,
+        )
+        again = ["--step", "q2", "--question", "merge  the pr", "--rec", "y"]
+        self.assertEqual(self.fleet("ask", "--project", "proj:a", *again).returncode, 2)
+        self.ask("--project", "proj:c", *again, at=at)
+        self.ask("--project", "proj:a", *again, "--replace", "--title", "Again", at=at)
+        other = ["--step", "q3", "--question", "Merge the docs PR?", "--rec", "n"]
+        self.ask("--project", "proj:a", *other, at=at)
+        for sid in ("q1", "q2"):
+            self.ok("project", "step", "--project", "proj:a", "--id", sid, "--state", "done")
+        self.ask(
+            "--project",
+            "proj:a",
+            "--step",
+            "q4",
+            "--question",
+            "Merge the PR?",
+            "--rec",
+            "y",
+            at=at,
+        )
+        steps = self.project()["steps"]
+        self.assertEqual([s["id"] for s in steps], ["q1", "q2", "q3", "q4"])
+        self.assertEqual(steps[1]["title"], "Again")
+
+    def test_ask_reword_check_sees_full_question_after_fit_cuts_need(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A", "--note", "n" * 1400)
+        words = ("alpha", "bravo", "charlie", "delta")
+        questions = [((w + " ") * 120)[:594] + "?" for w in words]
+        for n, question in enumerate(questions):
+            argv = ["--project", "proj:a", "--step", "q{}".format(n), "--question", question]
+            self.ask(*argv, "--rec", "r" * 300, at="2026-12-01T10:00:0{}Z".format(n))
+        need = str(self.project()["steps"][0]["need"])
+        self.assertLess(len(need), len(questions[0]))
+        again = ["--step", "q9", "--question", questions[0], "--rec", "y"]
+        done = self.fleet("ask", "--project", "proj:a", *again)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("step q0 asks this already", done.stderr)
+
+    def test_metrics_count_live_and_archived_lines_once(self) -> None:
+        base = fl.fleet_dir()
+        d1, d2 = "2026-12-01T", "2026-12-02T"
+
+        def put(path: Path, *rows: fl.Row) -> None:
+            for row in rows:
+                fl.append(path, row)
+
+        def proj(at: str, steps: List[fl.Row], status: str = "active") -> fl.Row:
+            rec = {"id": "proj:a", "at": at, "status": status, "status_at": at, "items": ["i1"]}
+            return dict(rec, steps=steps)
+
+        def step(sid: str, state: str, at: str, **more: str) -> fl.Row:
+            return dict(
+                {"id": sid, "state": state, "at": at, "kind": "work", "session": ""}, **more
+            )
+
+        ask = step("q1", "ask", d1 + "10:00:00Z", kind="ask", waiting_on="user")
+        s1 = step("s1", "busy", d1 + "10:00:00Z", session="x1")
+        done = [
+            step("s1", "done", d1 + "12:00:00Z", session="x2"),
+            step("q1", "done", d1 + "12:00:00Z", kind="ask"),
+        ]
+        snaps = [
+            proj(d1 + "10:00:00Z", [s1, ask]),
+            proj(d1 + "11:00:00Z", [dict(s1, session="x2"), ask]),
+            proj(d1 + "12:00:00Z", done),
+        ]
+        later = [
+            step("s2", "done", d2 + "08:00:00Z", session="y1"),
+            step("s3", "todo", d2 + "08:00:00Z", waiting_on="lead"),
+        ]
+        archived = "archive/{}/hosta.jsonl.20261201T230000Z"
+        put(base / archived.format("projects"), *snaps)
+        put(fl.projects_path(), snaps[-1], proj(d2 + "08:00:00Z", done + later, status="done"))
+        put(base / archived.format("inbox"), {"id": "i1", "at": d1 + "09:00:00Z"})
+        put(fl.inbox_path(), {"id": "i1", "state": "dispatched", "at": d1 + "09:30:00Z"})
+        asked = {"id": "proj:a#q1@x", "at": d1 + "10:00:00Z", "project": "proj:a"}
+        put(base / archived.format("asks"), asked)
+        put(fl.asks_path(), asked)
+        put(base / "asks/hostb.jsonl", {"id": "proj:b#q1@x", "at": d2 + "07:00:00Z"})
+        put(
+            fl.outbox_path(),
+            {"id": "w1", "state": "busy", "need": "DONE: shipped", "at": d1 + "12:00:00Z"},
+            {"id": "w1", "state": "gone", "need": "", "at": d1 + "13:00:00Z"},
+            {"id": "w2", "state": "busy", "need": "working", "at": d2 + "08:00:00Z"},
+            {"id": "w2", "state": "gone", "need": "working", "at": d2 + "09:00:00Z"},
+        )
+        days = json.loads(self.fleet("metrics", "--json").stdout)
+        keys = ["asks_opened", "asks_answered", "ask_answer_minutes_median", "steps_done"]
+        keys += ["steps_redispatched", "first_pass_rate", "lead_time_minutes_median"]
+        keys += ["open_steps_by_waiting_on", "gone_unmarked"]
+        self.assertEqual(
+            [[d["day"]] + [d[k] for k in keys] for d in days],
+            [
+                ["2026-12-01", 1, 1, 120.0, 2, 1, 0.5, None, {}, 0],
+                ["2026-12-02", 1, 0, None, 1, 0, 1.0, 1380.0, {"lead": 1}, 1],
+            ],
+        )
+        since = json.loads(self.fleet("metrics", "--json", "--since", "2026-12-02").stdout)
+        self.assertEqual(since, days[1:])
+        table = self.fleet("metrics").stdout.splitlines()
+        self.assertEqual(table[0].split()[:2], ["day", "asked"])
+        self.assertEqual(
+            table[2].split(),
+            ["2026-12-02", "1", "0", "-", "1", "0", "1.0", "1380.0", "lead:1", "1"],
+        )
+
+    def test_page_escapes_values_and_links_only_http(self) -> None:
+        title = ["--title", "<script>alert(1)</script>", "--folder", "Fleet/Web"]
+        self.ok("project", "set", "--id", "proj:a", *title, "--tag", 'person/"x"')
+        link = ["project", "link", "--project", "proj:a", "--kind", "pr", "--url"]
+        self.ok(*link, "javascript:alert(1)")
+        self.ok(*link, "https://ok/1?a=1&b=2")
+        step = ["project", "step", "--project", "proj:a", "--id", "s1", "--title", "T"]
+        self.ok(*step, "--need", 'say "hi" & <b>')
+        ask = ["ask", "--project", "proj:a", "--step", "q1", "--question", "Go?"]
+        self.ok(*ask, "--rec", "<i>yes</i>", "--link", "JaVaScript:x")
+        bound = {"FLEET_PROJECT": "proj:a", "FLEET_STEP": "s1"}
+        done = self.fleet("row", "--id", "w1", "--state", "busy", "--need", "on s1", env=bound)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.ok("row", "--id", "w2", "--state", "ask", "--need", "lost", "--folder", "/w/other")
+        out = self.root / "site" / "index.html"
+        out.parent.mkdir()
+        self.ok("page", "--out", str(out))
+        page = out.read_text(encoding="utf-8")
+        self.assertEqual([p.name for p in out.parent.iterdir()], ["index.html"])
+        for text in ("<script", "<b>", "<i>", 'href="javascript', "src="):
+            self.assertNotIn(text, page.lower())
+        for text in (
+            "&lt;script&gt;alert(1)&lt;/script&gt;",
+            "<td>javascript:alert(1)</td>",
+            "<td>JaVaScript:x</td>",
+            '<a href="https://ok/1?a=1&amp;b=2">',
+            "say &quot;hi&quot; &amp; &lt;b&gt;",
+            "person/&quot;x&quot;",
+            "<h2>Fleet/Web</h2>",
+            "&lt;i&gt;yes&lt;/i&gt;",
+        ):
+            self.assertIn(text, page)
+        self.assertRegex(page, r"generated \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \(UTC\)")
+        mine, other = page.split("<h2>Other sessions</h2>")
+        self.assertIn("on s1", mine)
+        self.assertIn("/w/other", other.split("<h2>Last asks</h2>")[0])
+        self.assertNotIn("on s1", other)
+
 
 class FakeAdapter:
     def __init__(self, ofs: Any) -> None:
@@ -1279,6 +1507,22 @@ class OfSyncTest(FleetCase):
         self.assertEqual([(i["kind"], i["text"]) for i in self.sync()], [("answer", "ship it")])
         self.assertEqual(proj.tags, ["person/alice", "phase/review", "owner/ana"])
         self.assertTrue(proj.note.endswith("pipeline Prod https://p/2\nanswer: ship it"))
+
+    def test_step_note_carries_rec_and_waiting_on_above_the_answer(self) -> None:
+        self.cli("project", "set", "--id", "proj:a", "--title", "A")
+        self.step(
+            *["s1", "--title", "Merge?", "--need", "ok to merge?", "--rec", "answer: yes\nnow"]
+            + ["--waiting-on", "user"]
+        )
+        self.assertEqual(self.sync(), [])
+        task = self.task("proj:a#s1")
+        want = "fleet:proj:a#s1\nok to merge?\nrec: answer: yes now\nwaiting on: user"
+        self.assertEqual(task.note, want)
+        task.note += "\nanswer: merge it"
+        self.assertEqual([(i["kind"], i["text"]) for i in self.sync()], [("answer", "merge it")])
+        self.step("s1", "--waiting-on", "lead")
+        self.sync()
+        self.assertEqual(task.note, want.replace("user", "lead") + "\nanswer: merge it")
 
     def test_osascript_adapter_batches_and_logs_item_errors(self) -> None:
         replies = [

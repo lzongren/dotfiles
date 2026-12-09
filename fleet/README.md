@@ -46,6 +46,8 @@ hostname. Folder: `FLEET_DIR`, default `~/fleet`.
 | `fleet dispatch --item --folder --text` | start `claude` in a new tmux session `cc-<folder>` |
 | `fleet send --row --text` | type text into the row's tmux pane, then Enter |
 | `fleet reap`, `fleet compact` | mark rows of dead pids `gone`; rewrite files over 500 lines |
+| `fleet ask --project --step --question --rec` | put one question to you as an `ask` step |
+| `fleet metrics`, `fleet page --out` | per-day flow metrics; static HTML worklog |
 
 ## Projects (v2)
 
@@ -106,6 +108,50 @@ a project whose links do not fit in one line is refused.
 OmniFocus: project tag `phase/<phase>` (other `phase/*` tags go), `owner/lead` or `owner/<name>`
 for a project lead, step tag `kind/<kind>`, and one note line per link `<kind> <state> <url>`
 above your `answer:` section.
+
+## Ask the human
+
+```sh
+fleet project step --project proj:docs --id s2 --rec "take plan B" --waiting-on user
+fleet project step --project proj:docs --id s2 --state done --answer "B" --waiting-on lead
+fleet ask --project proj:docs --step q1 --question "Merge now or after the bake?" \
+  --rec "after the bake" --link https://example.com/pr/7
+```
+
+Steps carry `rec` (the lead's recommendation), `answer` (the human's answer) and `waiting_on`
+(`lead`, `user` or a name). `of-sync` adds `rec: ...` and `waiting on: ...` lines to the step
+note, above your `answer:` section.
+
+`fleet ask` is the one way a lead asks you something. It writes the step (kind and state `ask`,
+waiting on `user`), appends one line to `asks/<host>.jsonl`, prints the last 5 asks of all hosts
+and then the line to post: `ASK <project>#<step>: <question> (rec: <rec>) <link>`. It posts
+nothing. It exits 2 with one line on stderr when the question is empty or over 600 characters,
+the rec is empty, or an open ask step in the project has the same question (case, spaces and
+punctuation ignored); `--replace` asks it again.
+
+## Metrics
+
+```sh
+fleet metrics --since 2026-12-01 [--json]
+```
+
+Read-only, per UTC day, from the live files and the `archive/` copies that `compact` keeps
+(each distinct line counts once): asks opened, asks answered and the median minutes from ask to
+done, steps done, steps re-dispatched (session changed), first-pass rate (done steps never
+re-dispatched or done before), median lead time from the first inbox item to project `done`,
+open steps by `waiting_on` at the end of the day, and rows that went `gone` without a
+`DONE:`/`ASK:`/`NEXT:` need.
+
+## Worklog page
+
+```sh
+fleet page --out ~/fleet-page/index.html
+```
+
+Writes one static HTML file (inline CSS, no scripts, no external assets) by temp file and
+rename: projects by folder with their links, steps and the rows bound to them, an "Other
+sessions" section for rows with no project, and the last 20 asks. Every value is HTML-escaped;
+only `http(s)` URLs become links. It does not serve the file.
 
 ## Files
 
