@@ -255,6 +255,14 @@ def fit(project: fl.Row) -> fl.Row:
     return project
 
 
+def role_may(cmd: str, roles: Tuple[str, ...]) -> str:
+    # No FLEET_ROLE is the user at a shell; any other value not in roles is refused.
+    role = os.environ.get("FLEET_ROLE", "")
+    if role and role not in roles:
+        sys.exit("fleet: {} is not allowed for FLEET_ROLE={}".format(cmd, role))
+    return role
+
+
 def checked_tags(tags: List[str]) -> List[str]:
     # The guard reads allow/* tags as grants, so only the lead may write them.
     if any(t.startswith("allow/") for t in tags) and os.environ.get("FLEET_ROLE") != "lead":
@@ -372,6 +380,17 @@ def has_session(name: str) -> bool:
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
+    role = role_may("dispatch", ("lead", "plead"))
+    settings = args.settings or os.environ.get("FLEET_WORKER_SETTINGS")
+    if role:
+        want = os.environ.get("FLEET_WORKER_SETTINGS", "")
+        real = [os.path.realpath(os.path.expanduser(x)) for x in (settings or "", want)]
+        if not (settings and want and real[0] == real[1]):
+            sys.exit("fleet: an agent dispatches only with FLEET_WORKER_SETTINGS")
+    if role == "plead" and (
+        args.role != "worker" or args.project != os.environ.get("FLEET_PROJECT")
+    ):
+        sys.exit("fleet: a familiar dispatches only workers in its own project")
     folder = os.path.abspath(os.path.expanduser(args.folder))
     if args.step and not args.project:
         sys.exit("fleet: --step needs --project")
@@ -411,10 +430,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         argv += ["-e", "FLEET_PROJECT=" + args.project]
     if args.step:
         argv += ["-e", "FLEET_STEP=" + args.step]
-    argv += ["--", claude, "--resume" if args.resume else "--session-id", sid, "-n", name]
-    settings = args.settings or os.environ.get("FLEET_WORKER_SETTINGS")
     if settings:
-        argv += ["--settings", os.path.abspath(os.path.expanduser(settings))]
+        settings = os.path.abspath(os.path.expanduser(settings))
+        argv += ["-e", "FLEET_WORKER_SETTINGS=" + settings]
+    argv += ["--", claude, "--resume" if args.resume else "--session-id", sid, "-n", name]
+    if settings:
+        argv += ["--settings", settings]
     # "--" so a task text that starts with "-" is the prompt, not a claude flag.
     argv += ["--", text]
     subprocess.run(argv, check=True, stdin=subprocess.DEVNULL)
@@ -437,7 +458,11 @@ def link_target(link: str) -> str:
 
 
 def cmd_send(args: argparse.Namespace) -> int:
+    role = role_may("send", ("lead", "plead"))
     row = fl.fold_dir("outbox").get(args.row)
+    mine = (row or {}).get("project") == os.environ.get("FLEET_PROJECT")
+    if role == "plead" and not (mine and (row or {}).get("role") == "worker"):
+        sys.exit("fleet: a familiar sends only to workers in its own project")
     target = link_target(str((row or {}).get("link", "")))
     if not target:
         print("fleet: row {} has no tmux link".format(args.row), file=sys.stderr)
@@ -494,6 +519,7 @@ def ask_line(ask: fl.Row) -> str:
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
+    role_may("ask", ("lead",))
     question, rec = flat(args.question), flat(args.rec)
     if not question:
         refuse("ask needs a non-empty --question")

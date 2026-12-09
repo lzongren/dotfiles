@@ -717,7 +717,8 @@ class ProjectTest(FleetCase):
         self.assertEqual(
             env,
             ["-e", "FLEET_ITEM=i", "-e", "FLEET_ROLE=worker"]
-            + ["-e", "FLEET_PROJECT=proj:a", "-e", "FLEET_STEP=s1"],
+            + ["-e", "FLEET_PROJECT=proj:a", "-e", "FLEET_STEP=s1"]
+            + ["-e", "FLEET_WORKER_SETTINGS=" + settings],
         )
         claude = json.loads((self.root / "claude.json").read_text())
         self.assertEqual(claude[4:], ["--settings", settings, "--", "go"])
@@ -860,8 +861,56 @@ class ProjectTest(FleetCase):
             ).returncode,
             0,
         )
-        (got,) = json.loads(self.fleet("projects", "--json").stdout)[0]["steps"]
-        self.assertEqual((got["tags"], got["kind"]), (["allow/self-dm"], "wait"))
+        (made,) = json.loads(self.fleet("projects", "--json").stdout)[0]["steps"]
+        self.assertEqual((made["tags"], made["kind"]), (["allow/self-dm"], "wait"))
+
+    def test_agent_roles_limit_send_dispatch_and_ask(self) -> None:
+        fl.append(fl.outbox_path(), {"id": "lead", "role": "lead", "link": "tmux:fleet-lead:1"})
+        fl.append(
+            fl.outbox_path(),
+            {"id": "w", "role": "worker", "project": "proj:a", "link": "tmux:w:1"},
+        )
+        fl.append(
+            fl.outbox_path(),
+            {"id": "x", "role": "worker", "project": "proj:b", "link": "tmux:x:1"},
+        )
+        worker = str(self.root / "worker.json")
+        Path(worker).write_text("{}")
+        fam = {"FLEET_ROLE": "plead", "FLEET_PROJECT": "proj:a", "FLEET_WORKER_SETTINGS": worker}
+        send = ["send", "--text", "hi", "--row"]
+        for row, env, ok in (
+            ("lead", {"FLEET_ROLE": "worker"}, False),
+            ("w", {"FLEET_ROLE": "worker"}, False),
+            ("lead", fam, False),
+            ("x", fam, False),
+            ("w", fam, True),
+            ("lead", {"FLEET_ROLE": "lead"}, True),
+            ("w", {"FLEET_ROLE": "bogus"}, False),
+        ):
+            with self.subTest(row=row, env=env):
+                self.assertEqual(self.fleet(*send, row, env=env).returncode == 0, ok)
+        go = ["dispatch", "--item", "i", "--folder", str(self.root / "d"), "--text", "x"]
+        lead = {"FLEET_ROLE": "lead", "FLEET_WORKER_SETTINGS": worker}
+        for extra, env, ok in (
+            ([], {"FLEET_ROLE": "worker", "FLEET_WORKER_SETTINGS": worker}, False),
+            ([], {"FLEET_ROLE": "lead"}, False),
+            (["--settings", str(self.root / "other.json")], lead, False),
+            (["--settings", worker], lead, True),
+            (["--project", "proj:a", "--role", "plead"], fam, False),
+            (["--project", "proj:b"], fam, False),
+        ):
+            with self.subTest(extra=extra, env=env):
+                self.assertEqual(self.fleet(*go, *extra, env=env).returncode == 0, ok)
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        done = self.fleet(*go, "--project", "proj:a", env=fam)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        start = [c for c in self.tmux_calls() if c[0] == "new-session"][-1]
+        self.assertIn("FLEET_WORKER_SETTINGS=" + worker, start)
+        ask = ["ask", "--project", "proj:a", "--step", "q", "--question", "Q?", "--rec", "R"]
+        for role in ("worker", "plead"):
+            got = self.fleet(*ask, env={"FLEET_ROLE": role})
+            self.assertNotEqual(got.returncode, 0, role)
+            self.assertIn("not allowed for FLEET_ROLE=" + role, got.stderr)
 
     def test_step_rec_answer_and_waiting_on_round_trip(self) -> None:
         self.ok("project", "set", "--id", "proj:a", "--title", "A")
