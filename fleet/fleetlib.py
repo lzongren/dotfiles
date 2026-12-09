@@ -9,7 +9,7 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 Row = Dict[str, Any]
 
@@ -46,6 +46,10 @@ def inbox_path() -> Path:
     return fleet_dir() / "inbox" / (host() + ".jsonl")
 
 
+def projects_path() -> Path:
+    return fleet_dir() / "projects" / (host() + ".jsonl")
+
+
 def encode(row: Row) -> bytes:
     row = dict(row)
     while True:
@@ -72,13 +76,25 @@ class Locked:
         os.close(self.fd)
 
 
+def _write(path: Path, row: Row) -> None:
+    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, encode(row))
+    finally:
+        os.close(fd)
+
+
 def append(path: Path, row: Row) -> None:
     with Locked(path):
-        fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-        try:
-            os.write(fd, encode(row))
-        finally:
-            os.close(fd)
+        _write(path, row)
+
+
+def update(path: Path, key: str, change: Callable[[Optional[Row]], Row]) -> Row:
+    # flock is per open file: calling append() here would block on our own lock.
+    with Locked(path):
+        row = change(fold(read(path)).get(key))
+        _write(path, row)
+    return row
 
 
 def read(path: Path) -> Iterator[Row]:

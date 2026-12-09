@@ -47,13 +47,43 @@ hostname. Folder: `FLEET_DIR`, default `~/fleet`.
 | `fleet send --row --text` | type text into the row's tmux pane, then Enter |
 | `fleet reap`, `fleet compact` | mark rows of dead pids `gone`; rewrite files over 500 lines |
 
+## Projects (v2)
+
+A lead groups asks into projects in `projects/<host>.jsonl` and runs one worker per step.
+`of-sync` shows each project in OmniFocus and reads your edits back.
+
+```
+ lead: fleet project set/step ──> projects/<host>.jsonl ──of-sync──> folder, project, step tasks
+ lead: fleet dispatch --project --step ──> worker env FLEET_PROJECT/STEP ──> rows in the project
+ you: tick, answer:, new task in the project ──> inbox/mac.jsonl ──> lead
+```
+
+```sh
+fleet project set --id proj:docs --title "Docs refresh" --folder Fleet/Docs --tag person/alice
+fleet project step --project proj:docs --id s1 --title "Draft the page" --due 2026-12-12
+fleet dispatch --item slack:C1:17 --folder ~/src/docs --text "draft it" --project proj:docs \
+  --step s1
+fleet projects --status active
+```
+
+`project set` needs `--title` to create; on later calls each flag given replaces that field,
+`--tag` replaces the tags and `--item` adds an item. `project step` needs `--title` for a new step
+(at most 20). `dispatch --step` marks the step `busy`.
+
+`FLEET_WORKER_SETTINGS=<path>` adds `--settings <path>` to each worker. A project line stays
+under 4000 bytes: the CLI cuts the note (max 1500 chars) and step needs to fit. Folder and tag
+paths use `/` (`person/alice` is a nested tag). Rows without a project go to `Fleet/Agents`.
+A step or project you close in OmniFocus opens again only when the lead changes its state or
+status after your tick (to reopen with no real change, set `--status hold` then `--status
+active`, or another step state and back).
+
 ## Files
 
 | file | role |
 |---|---|
 | `fleet` | CLI |
 | `fleetlib.py` | append, fold, compact, host and folder lookup, plugin registration |
-| `of-sync` | OmniFocus mirror and read-back, Omni Automation script inline |
+| `of-sync` | OmniFocus mirror of rows and projects and read-back, Omni Automation script inline |
 | `claude-plugin/` | Claude Code plugin with the command hooks |
 | `install.sh` | per-host setup |
 | `test/` | `python3 -m unittest discover -s fleet/test` |

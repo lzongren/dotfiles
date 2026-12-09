@@ -6,9 +6,9 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
@@ -20,55 +20,165 @@ else:
     Protocol = object
 
 PROJECT = "Agents"
+FOLDER = "Fleet"
+CLOSED = ("done", "dropped")
 NEW_TAG = "agent"
 MAC_INBOX = "mac.jsonl"
 OSA_TIMEOUT = 30
 
 OMNI_JS = r"""
 (function (req) {
-  function key(t) {
-    var first = (t.note || "").split("\n")[0];
+  var errors = [];
+  function guard(what, fn) {
+    try { fn(); return true; } catch (e) { errors.push(what + ": " + e); return false; }
+  }
+  function key(o) {
+    var first = (o.note || "").split("\n")[0];
     return first.indexOf("fleet:") === 0 ? first.slice(6) : "";
   }
-  function tagged(t, name) {
-    return t.tags.some(function (g) { return g.name === name; });
-  }
+  function stamp(d) { return d ? d.toISOString().slice(0, 19) + "Z" : ""; }
+  function closed(t) { return t.completed || !!t.dropDate; }
+  function names(o) { return o.tags.map(function (g) { return g.name; }); }
   if (req.op === "list") {
-    return JSON.stringify(flattenedTasks.filter(function (t) {
-      return key(t) !== "" || (!t.completed && tagged(t, req.newTag));
-    }).map(function (t) {
-      return {
-        id: t.id.primaryKey, name: t.name, note: t.note || "", completed: t.completed,
-        done_at: t.completionDate ? t.completionDate.toISOString().slice(0, 19) + "Z" : "",
-        flagged: t.flagged, tags: t.tags.map(function (g) { return g.name; }),
-        project: t.containingProject ? t.containingProject.name : ""
-      };
-    }));
+    var out = [];
+    flattenedProjects.forEach(function (p) {
+      guard("list project " + p.name, function () {
+        if (key(p) === "") { return; }
+        var s = p.status;
+        out.push({
+          id: p.id.primaryKey, kind: "project", name: p.name, note: p.note || "",
+          completed: s === Project.Status.Done || s === Project.Status.Dropped,
+          done_at: stamp(p.completionDate || p.dropDate), flagged: p.flagged, tags: names(p)
+        });
+      });
+    });
+    flattenedTasks.forEach(function (t) {
+      guard("list task " + t.name, function () {
+        // A project's root task: its project is listed above.
+        if (t.project) { return; }
+        var owner = t.containingProject;
+        var pkey = owner ? key(owner) : "";
+        var user = pkey !== "" || names(t).indexOf(req.newTag) >= 0;
+        if (key(t) === "" && (closed(t) || !user)) { return; }
+        out.push({
+          id: t.id.primaryKey, name: t.name, note: t.note || "", completed: closed(t),
+          done_at: stamp(t.completionDate || t.dropDate), flagged: t.flagged, tags: names(t),
+          project: owner ? owner.name : "", project_key: pkey
+        });
+      });
+    });
+    return JSON.stringify({ tasks: out, errors: errors });
   }
   if (req.op === "complete") {
     var done = Task.byIdentifier(req.id);
     if (done && !done.completed) { done.markComplete(); }
     return "";
   }
-  var t = flattenedTasks.find(function (x) { return key(x) === req.key && !x.completed; }) ||
-    flattenedTasks.find(function (x) { return key(x) === req.key; });
-  if (t && t.completed) {
-    t.markIncomplete();
-    t.note = req.note;
+  var projects = {}, tasks = {}, agentsProject = null;
+  flattenedProjects.forEach(function (p) {
+    guard("map project " + p.name, function () { if (key(p)) { projects[key(p)] = p; } });
+  });
+  flattenedTasks.forEach(function (t) {
+    guard("map task " + t.name, function () {
+      var k = t.project ? "" : key(t);
+      if (k && (!tasks[k] || closed(tasks[k]))) { tasks[k] = t; }
+    });
+  });
+  function folderAt(path) {
+    var at = null;
+    path.split("/").filter(Boolean).forEach(function (n) {
+      at = (at ? at.folderNamed(n) : folderNamed(n)) || (at ? new Folder(n, at) : new Folder(n));
+    });
+    return at;
   }
-  if (!t) {
-    var where = inbox.ending;
-    if (req.project) {
-      where = flattenedProjects.byName(req.project) || new Project(req.project);
+  function tagAt(path) {
+    var at = null;
+    path.split("/").filter(Boolean).forEach(function (n) {
+      at = (at ? at.tagNamed(n) : tagNamed(n)) || (at ? new Tag(n, at) : new Tag(n));
+    });
+    return at;
+  }
+  function agents() {
+    if (!agentsProject) {
+      var home = folderAt(req.fleet);
+      agentsProject = home.projectNamed(req.agents) || projectNamed(req.agents);
+      if (!agentsProject) {
+        agentsProject = new Project(req.agents, home);
+      } else if (!agentsProject.parentFolder) {
+        moveSections([agentsProject], home);
+      }
     }
-    t = new Task(req.name, where);
-    t.note = req.note;
+    return agentsProject;
   }
-  t.name = req.name;
-  t.flagged = req.flagged;
-  t.removeTags(t.tags.filter(function (g) { return g.name.indexOf("fleet-") === 0; }));
-  if (req.tag) { t.addTag(flattenedTags.byName(req.tag) || new Tag(req.tag)); }
-  return t.id.primaryKey;
+  function ids(list) { return list.map(function (o) { return o.id.primaryKey; }).sort().join(); }
+  function set(o, field, value) { if (o[field] !== value) { o[field] = value; } }
+  function setNote(o, note) {
+    var cur = o.note || "";
+    var at = cur.search(/^[ \t]*answer:/m);
+    set(o, "note", at > 0 ? note + "\n" + cur.slice(at) : note);
+  }
+  function setCommon(o, s) {
+    set(o, "name", s.name);
+    setNote(o, s.note);
+    set(o, "flagged", s.flagged);
+    var want = s.tags.map(tagAt);
+    if (ids(want) !== ids(o.tags)) {
+      o.removeTags(o.tags);
+      o.addTags(want);
+    }
+    ["due", "defer"].forEach(function (f) {
+      if (s[f] === undefined) { return; }
+      var d = s[f] ? new Date(s[f] + "T00:00:00") : null;
+      var old = o[f + "Date"];
+      if ((old ? old.getTime() : 0) !== (d ? d.getTime() : 0)) { o[f + "Date"] = d; }
+    });
+  }
+  var STATUS = {
+    active: Project.Status.Active, hold: Project.Status.OnHold,
+    done: Project.Status.Done, dropped: Project.Status.Dropped
+  };
+  function upsertProject(s) {
+    var home = s.folder ? folderAt(s.folder) : null;
+    var p = projects[s.key];
+    if (!p) {
+      p = home ? new Project(s.name, home) : new Project(s.name);
+      projects[s.key] = p;
+    } else if (ids(p.parentFolder ? [p.parentFolder] : []) !== ids(home ? [home] : [])) {
+      moveSections([p], home || library.ending);
+    }
+    setCommon(p, s);
+    if (p.status !== STATUS[s.status]) { p.status = STATUS[s.status]; }
+  }
+  function upsertTask(s) {
+    var t = tasks[s.key];
+    if (t && closed(t) && s.status === "active") {
+      if (t.dropDate) { t.active = true; }
+      if (t.completed) { t.markIncomplete(); }
+      if (closed(t)) { throw new Error("could not reopen"); }
+      t.note = s.note;
+    }
+    if (!t) {
+      var where = inbox.ending;
+      if (s.project === req.agents) {
+        where = agents();
+      } else if (s.project) {
+        where = projects[s.project];
+        if (!where) { throw new Error("no OmniFocus project for " + s.project); }
+      }
+      t = new Task(s.name, where);
+      tasks[s.key] = t;
+    }
+    setCommon(t, s);
+    if (closed(t)) { return; }
+    if (s.status === "done") { t.markComplete(); }
+    if (s.status === "dropped") {
+      if (typeof t.drop === "function") { t.drop(false); } else { t.markComplete(); }
+    }
+  }
+  var failed = req.specs.filter(function (s) {
+    return !guard(s.key, function () { (s.kind === "project" ? upsertProject : upsertTask)(s); });
+  });
+  return JSON.stringify({ errors: errors, failed: failed.map(function (s) { return s.key; }) });
 })(__REQ__)
 """
 
@@ -85,16 +195,35 @@ class OFTask:
     flagged: bool = False
     tags: List[str] = field(default_factory=list)
     project: str = ""
+    project_key: str = ""
+    kind: str = "task"
+
+
+@dataclass
+class Spec:
+    key: str
+    name: str
+    note: str
+    kind: str = "task"
+    tags: List[str] = field(default_factory=list)
+    flagged: bool = False
+    status: str = "active"
+    project: str = ""
+    folder: str = ""
+    due: Optional[str] = None
+    defer: Optional[str] = None
 
 
 class Adapter(Protocol):
     def list_tasks(self) -> List[OFTask]: ...
 
-    def upsert(
-        self, key: str, name: str, note: str, tag: str, flagged: bool, project: str
-    ) -> str: ...
+    def upsert(self, specs: List[Spec]) -> List[str]: ...
 
     def complete(self, of_id: str) -> None: ...
+
+
+def log(text: str) -> None:
+    print("{} of-sync: {}".format(fl.now(), text), file=sys.stderr)
 
 
 class OsaAdapter:
@@ -115,13 +244,20 @@ class OsaAdapter:
             ) from exc
         return done.stdout.strip()
 
-    def list_tasks(self) -> List[OFTask]:
-        return [OFTask(**t) for t in json.loads(self.call({"op": "list", "newTag": NEW_TAG}))]
+    def call_json(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = json.loads(self.call(req))
+        for err in out.get("errors", []):
+            log(str(err))
+        return out
 
-    def upsert(self, key: str, name: str, note: str, tag: str, flagged: bool, project: str) -> str:
-        req: Dict[str, Any] = {"op": "upsert", "key": key, "name": name, "note": note}
-        req.update(tag=tag, flagged=flagged, project=project)
-        return self.call(req)
+    def list_tasks(self) -> List[OFTask]:
+        found = self.call_json({"op": "list", "newTag": NEW_TAG})["tasks"]
+        return [OFTask(**t) for t in found]
+
+    def upsert(self, specs: List[Spec]) -> List[str]:
+        wire = [{k: v for k, v in asdict(s).items() if v is not None} for s in specs]
+        req = {"op": "upsert", "agents": PROJECT, "fleet": FOLDER, "specs": wire}
+        return [str(k) for k in self.call_json(req).get("failed", [])]
 
     def complete(self, of_id: str) -> None:
         self.call({"op": "complete", "id": of_id})
@@ -170,13 +306,21 @@ def read_back(
     for task in tasks:
         key = note_key(task.note)
         if not key:
-            if NEW_TAG in task.tags and not task.completed:
-                emit(sent, "of:" + task.id, "task", (task.name + "\n" + task.note).strip())
+            text = (task.name + "\n" + task.note).strip()
+            if task.completed:
+                continue
+            if task.project_key in live:
+                emit(sent, "of:" + task.id, "task", text, row=task.project_key)
+            elif NEW_TAG in task.tags:
+                emit(sent, "of:" + task.id, "task", text)
             continue
         if key not in live:
             continue
         if task.completed:
-            if key not in state["closed"] and state.get("legacy"):
+            # A closed project may close its open tasks too: only the project tick is the user's.
+            if key not in state["closed"] and task.project_key in state["closed"]:
+                state["closed"][key] = live[key]
+            elif key not in state["closed"] and state.get("legacy"):
                 state["closed"][key] = live[key]
             elif key not in state["closed"]:
                 item_id = "of:{}:{}".format(task.id, task.done_at)
@@ -196,15 +340,72 @@ def close(adapter: Adapter, state: Dict[str, Any], key: str, task: OFTask) -> No
     adapter.complete(task.id)
 
 
+def lines(*parts: Any) -> str:
+    return "\n".join(str(p) for p in parts if p)
+
+
 def push(
     adapter: Adapter,
     tasks: List[OFTask],
     state: Dict[str, Any],
     rows: Dict[str, fl.Row],
     items: Dict[str, fl.Row],
+    projects: Dict[str, fl.Row],
+    live: Dict[str, str],
 ) -> None:
     open_last = sorted(tasks, key=lambda t: not t.completed)
     by_key = {note_key(t.note): t for t in open_last if note_key(t.note)}
+    specs: List[Spec] = []
+    reopened: Set[str] = set()
+
+    def want(spec: Spec, at: str, reopen: bool) -> bool:
+        task = by_key.get(spec.key)
+        closing = spec.status in CLOSED
+        if task is None:
+            if not closing:
+                specs.append(spec)
+            return not closing
+        if task.completed:
+            # The baseline is the record's 'at' when the tick was read: done_at is the Mac's clock.
+            if closing or not reopen or at <= state["closed"][spec.key]:
+                return True
+            reopened.add(spec.key)
+        elif closing:
+            state["closed"].setdefault(spec.key, "")
+        specs.append(spec)
+        return True
+
+    shown: Set[str] = set()
+    for pid, proj in projects.items():
+        status = str(proj.get("status") or "active")
+        spec = Spec(
+            pid,
+            str(proj.get("title") or pid),
+            lines("fleet:" + pid, proj.get("note")),
+            kind="project",
+            tags=list(proj.get("tags") or []),
+            flagged=bool(proj.get("flagged")),
+            status=status,
+            folder=str(proj.get("folder") or ""),
+            due=str(proj.get("due") or ""),
+            defer=str(proj.get("defer") or ""),
+        )
+        if not want(spec, live[pid], status not in CLOSED):
+            continue
+        shown.add(pid)
+        for step in proj.get("steps") or []:
+            sstate, key = str(step.get("state") or "todo"), "{}#{}".format(pid, step.get("id"))
+            spec = Spec(
+                key,
+                str(step.get("title") or key),
+                lines("fleet:" + key, step.get("need")),
+                tags=list(step.get("tags") or []) + ["fleet-" + sstate],
+                flagged=sstate == "ask",
+                status=sstate if sstate in CLOSED else "active",
+                project=pid,
+                due=str(step.get("due") or ""),
+            )
+            want(spec, live[key], sstate not in CLOSED)
     for key, row in rows.items():
         task = by_key.get(key)
         rstate = str(row.get("state", ""))
@@ -212,17 +413,15 @@ def push(
             if task is not None and not task.completed:
                 close(adapter, state, key, task)
             continue
-        if task is not None and task.completed:
-            # The baseline is the row's 'at' when the tick was read: done_at is the Mac's clock.
-            if rstate not in ("busy", "ask") or str(row.get("at", "")) <= state["closed"][key]:
-                continue
-            del state["closed"][key]
-            task = None
-        folder = os.path.basename(str(row.get("folder", "")).rstrip("/"))
-        name = " ".join(s for s in ("[{}]".format(rstate), folder, row.get("need", "")) if s)
-        tag, flagged = "fleet-" + rstate, rstate == "ask"
-        if task is None or (task.name, tag in task.tags, task.flagged) != (name, True, flagged):
-            adapter.upsert(key, name, "fleet:" + key, tag, flagged, PROJECT)
+        project = str(row.get("project") or "")
+        if project in shown:
+            label = str(row.get("agent") or "")
+        else:
+            project, label = PROJECT, os.path.basename(str(row.get("folder", "")).rstrip("/"))
+        name = " ".join(s for s in ("[{}]".format(rstate), label, row.get("need", "")) if s)
+        tags, flagged = ["fleet-" + rstate], rstate == "ask"
+        spec = Spec(key, name, "fleet:" + key, tags=tags, flagged=flagged, project=project)
+        want(spec, live[key], rstate in ("busy", "ask"))
     for key, item in items.items():
         if key.startswith("of:"):
             continue
@@ -233,23 +432,34 @@ def push(
         elif task is None:
             text = str(item.get("text", ""))
             first = next((s.strip() for s in text.splitlines() if s.strip()), key)
-            adapter.upsert(key, first[:200], "fleet:{}\n{}".format(key, text), "", False, "")
+            specs.append(Spec(key, first[:200], "fleet:{}\n{}".format(key, text)))
+    if specs:
+        # Drop a reopen baseline only after the upsert returns without that key failing: a raise
+        # or a still-closed task must leave it, so the next run retries the reopen.
+        for key in reopened - set(adapter.upsert(specs)):
+            del state["closed"][key]
 
 
 def sync(adapter: Adapter, state_path: Path) -> None:
     inbox = fl.fleet_dir() / "inbox"
     rows = fl.fold_dir("outbox")
+    projects = fl.fold_dir("projects")
     items: Dict[str, fl.Row] = {}
     for path in sorted(inbox.glob("*.jsonl")):
         if path.name != MAC_INBOX:
             items.update(fl.fold(fl.read(path)))
     live = {k: str(r.get("at", "")) for k, r in dict(items, **rows).items()}
+    for pid, proj in projects.items():
+        # Status and step state change times: a new progress note must not reopen a user's tick.
+        live[pid] = str(proj.get("status_at") or proj.get("at", ""))
+        for step in proj.get("steps") or []:
+            live["{}#{}".format(pid, step.get("id"))] = str(step.get("at") or live[pid])
     state = load_state(state_path, live)
     sent = {r["id"] for r in fl.read(inbox / MAC_INBOX)}
     tasks = adapter.list_tasks()
     try:
         read_back(tasks, state, live, sent)
-        push(adapter, tasks, state, rows, items)
+        push(adapter, tasks, state, rows, items, projects, live)
     finally:
         save_state(state_path, state)
     fl.compact(inbox / MAC_INBOX)
@@ -259,7 +469,7 @@ def main() -> int:
     try:
         sync(OsaAdapter(), Path.home() / ".local/state/fleet/of-sync.json")
     except RuntimeError as exc:
-        print("{} of-sync: {}".format(fl.now(), exc), file=sys.stderr)
+        log(str(exc))
         return 1
     return 0
 

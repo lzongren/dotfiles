@@ -5,11 +5,14 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -80,7 +83,8 @@ class FleetCase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, self.env)
         patcher.start()
         self.addCleanup(patcher.stop)
-        for key in ("TMUX_PANE", "FLEET_ITEM", "STUB_CC", "STUB_HAVE"):
+        unset = ("TMUX_PANE", "FLEET_ITEM", "STUB_CC", "STUB_HAVE", "FLEET_WORKER_SETTINGS")
+        for key in unset + ("FLEET_PROJECT", "FLEET_STEP"):
             os.environ.pop(key, None)
 
     def tearDown(self) -> None:
@@ -142,6 +146,22 @@ class LibTest(FleetCase):
         lines = path.read_text().splitlines()
         self.assertEqual(len(lines), 600)
         self.assertEqual(len(fl.fold(fl.read(path))), 600)
+
+    def test_update_is_one_read_modify_write_per_lock(self) -> None:
+        path = fl.projects_path()
+        code = (
+            "import sys; sys.path.insert(0, {here!r}); import fleetlib as fl, pathlib\n"
+            "def add(old):\n"
+            "    row = old or {{'id': 'p', 'steps': []}}\n"
+            "    row['steps'].append(sys.argv[1] + str(n))\n"
+            "    return row\n"
+            "for n in range(40):\n"
+            "    fl.update(pathlib.Path({path!r}), 'p', add)"
+        ).format(here=str(HERE), path=str(path))
+        procs = [subprocess.Popen([sys.executable, "-c", code, tag]) for tag in ("p", "q")]
+        for proc in procs:
+            self.assertEqual(proc.wait(), 0)
+        self.assertEqual(len(fl.fold(fl.read(path))["p"]["steps"]), 80)
 
     def test_host_from_config_file(self) -> None:
         os.environ.pop("FLEET_HOST")
@@ -293,6 +313,12 @@ class HookTest(FleetCase):
                 self.assertEqual(row["host"], "hosta")
                 self.assertEqual(row["pid"], os.getpid())
         self.assertIn(["show", "-wv", "-t", "%7", "@cc"], self.tmux_calls())
+
+    def test_rows_carry_project_and_step_from_env(self) -> None:
+        row = self.hook({"hook_event_name": "Stop"}, FLEET_PROJECT="proj:a", FLEET_STEP="s1")
+        self.assertEqual((row["project"], row["step"]), ("proj:a", "s1"))
+        self.fleet("row", "--id", "s1", "--state", "ask", env={"FLEET_PROJECT": "proj:b"})
+        self.assertEqual((self.rows()["s1"]["project"], self.rows()["s1"]["step"]), ("proj:b", ""))
 
     def test_stop_rereads_busy_cc_once(self) -> None:
         cli = load_script("fleet_cli", "fleet")
@@ -471,33 +497,260 @@ class CommandTest(FleetCase):
         self.assertEqual(self.fleet("send", "--row", "nolink", "--text", "x").returncode, 1)
 
 
+@dataclass
+class Obj:
+    id: str
+    name: str
+    note: str = ""
+    kind: str = "task"
+    status: str = "active"
+    done_at: str = ""
+    flagged: bool = False
+    tags: List[str] = field(default_factory=list)
+    project: str = ""
+    due: str = ""
+    defer: str = ""
+
+    @property
+    def completed(self) -> bool:
+        return self.status in ("done", "dropped")
+
+
+class ProjectTest(FleetCase):
+    def project(self, pid: str = "proj:a") -> fl.Row:
+        return fl.fold(fl.read(fl.projects_path()))[pid]
+
+    def ok(self, *args: str) -> None:
+        done = self.fleet(*args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_set_creates_with_title_then_merges(self) -> None:
+        done = self.fleet("project", "set", "--id", "proj:a", "--note", "x")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("needs --title", done.stderr)
+        self.assertFalse(fl.projects_path().exists())
+        for bad in (["--id", "a"], ["--id", "proj:a#1"], ["--due", "12/09"], ["--status", "x"]):
+            with self.subTest(bad=bad):
+                argv = ["project", "set", "--id", "proj:a", "--title", "A"] + bad
+                self.assertEqual(self.fleet(*argv).returncode, 2)
+
+        self.ok("project", "set", "--id", "proj:a", "--title", "A", "--item", "slack:C:1")
+        rec = self.project()
+        self.assertEqual(
+            {k: rec[k] for k in rec if k not in ("at", "status_at")},
+            {
+                "v": 1,
+                "id": "proj:a",
+                "title": "A",
+                "folder": "",
+                "status": "active",
+                "note": "",
+                "tags": [],
+                "flagged": False,
+                "due": "",
+                "defer": "",
+                "items": ["slack:C:1"],
+                "steps": [],
+            },
+        )
+        born = rec["status_at"]
+        self.ok(
+            *["project", "set", "--id", "proj:a", "--folder", "Fleet/Reviews", "--flagged"]
+            + ["--tag", "person/alice", "--tag", "kind/review", "--due", "2026-1-5"]
+            + ["--item", "slack:C:1", "--item", "slack:C:2", "--note", "half way"]
+        )
+        rec = self.project()
+        self.assertEqual(
+            (rec["title"], rec["folder"], rec["flagged"], rec["tags"], rec["due"], rec["note"]),
+            ("A", "Fleet/Reviews", True, ["person/alice", "kind/review"], "2026-01-05", "half way"),
+        )
+        self.assertEqual((rec["items"], rec["status_at"]), (["slack:C:1", "slack:C:2"], born))
+        self.ok("project", "set", "--id", "proj:a", "--no-flagged", "--tag", "", "--status", "hold")
+        rec = self.project()
+        self.assertEqual((rec["flagged"], rec["tags"], rec["status"]), (False, [], "hold"))
+        self.assertEqual(rec["status_at"], rec["at"])
+
+    def test_step_upserts_and_stamps_state_changes(self) -> None:
+        step = ["project", "step", "--project", "proj:a", "--id", "s1"]
+        self.assertIn("no project proj:a", self.fleet(*step, "--title", "T").stderr)
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.assertIn("needs --title", self.fleet(*step).stderr)
+        self.ok(*step, "--title", "Review", "--tag", "person/bob", "--due", "2026-12-10")
+        first = self.project()["steps"]
+        self.assertEqual(
+            first,
+            [
+                {
+                    "id": "s1",
+                    "title": "Review",
+                    "state": "todo",
+                    "tags": ["person/bob"],
+                    "due": "2026-12-10",
+                    "need": "",
+                    "at": first[0]["at"],
+                }
+            ],
+        )
+        with mock.patch.object(fl, "now", return_value="2999-01-01T00:00:00Z"):
+            cli = load_script("fleet_cli", "fleet")
+            cli.main(step[:] + ["--need", "reading"])
+            self.assertEqual(self.project()["steps"][0]["at"], first[0]["at"])
+            cli.main(step[:] + ["--state", "busy"])
+        rec = self.project()
+        self.assertEqual(rec["steps"][0]["at"], "2999-01-01T00:00:00Z")
+        self.assertEqual(
+            (rec["steps"][0]["state"], rec["steps"][0]["need"], rec["steps"][0]["tags"]),
+            ("busy", "reading", ["person/bob"]),
+        )
+        self.assertEqual(self.fleet(*step, "--state", "later").returncode, 2)
+
+    def test_twenty_steps_at_most(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        cli = load_script("fleet_cli", "fleet")
+        for n in range(20):
+            cli.main(["project", "step", "--project", "proj:a", "--id", str(n), "--title", "t"])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            cli.main(["project", "step", "--project", "proj:a", "--id", "x", "--title", "t"])
+        self.assertEqual(len(self.project()["steps"]), 20)
+        cli.main(["project", "step", "--project", "proj:a", "--id", "3", "--state", "done"])
+        self.assertEqual(self.project()["steps"][3]["state"], "done")
+
+    def test_long_note_and_needs_are_cut_to_one_line(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        cli.main(["project", "set", "--id", "proj:a", "--title", "A", "--note", "n" * 5000])
+        self.assertEqual(self.project()["note"], "n" * cli.NOTE_MAX)
+        step = ["project", "step", "--project", "proj:a", "--title", "t", "--id"]
+        cli.main(step + ["s0", "--need", "\u00e9" * 3000])
+        cli.main(step + ["s1", "--need", "short"])
+        line = fl.projects_path().read_bytes().splitlines()[-1]
+        self.assertLess(len(line) + 1, fl.MAX_LINE)
+        self.assertGreater(len(line) + 1, fl.MAX_LINE - 100)
+        rec = json.loads(line)
+        note, need = rec["note"], rec["steps"][0]["need"]
+        self.assertTrue(500 < len(note) < cli.NOTE_MAX and set(note) == {"n"})
+        self.assertTrue(500 < len(need) < 3000 and set(need) == {"\u00e9"})
+        self.assertEqual(rec["steps"][1]["need"], "short")
+
+    def test_projects_lists_all_hosts_and_filters(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        b = ["project", "set", "--id", "proj:b", "--title", "B", "--status", "done"]
+        self.fleet(*b, env={"FLEET_HOST": "hostb"})
+        both = json.loads(self.fleet("projects", "--json").stdout)
+        self.assertEqual(sorted(p["id"] for p in both), ["proj:a", "proj:b"])
+        done = json.loads(self.fleet("projects", "--json", "--status", "done").stdout)
+        self.assertEqual([p["id"] for p in done], ["proj:b"])
+        self.assertEqual(
+            self.fleet("projects").stdout.splitlines(),
+            ["active\tproj:a\tA\t"] + ["done\tproj:b\tB\t"],
+        )
+
+    def test_dispatch_joins_the_worker_to_a_step(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        base = ["dispatch", "--item", "i", "--folder", str(self.root), "--text", "go"]
+        for extra, err in (
+            (["--step", "s1"], "--step needs --project"),
+            (["--project", "proj:b"], "no project proj:b"),
+            (["--project", "proj:a", "--step", "s2"], "no step s2"),
+        ):
+            with self.subTest(extra=extra):
+                done = self.fleet(*(base + extra))
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(err, done.stderr)
+        self.assertEqual(self.tmux_calls(), [])
+
+        settings = str(self.root / "worker.json")
+        argv = base + ["--project", "proj:a", "--step", "s1"]
+        done = self.fleet(*argv, env={"FLEET_WORKER_SETTINGS": settings})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        start = [c for c in self.tmux_calls() if c[0] == "new-session"][0]
+        first, last = start.index("-c") + 2, start.index("--")
+        env = start[first:last]
+        self.assertEqual(
+            env, ["-e", "FLEET_ITEM=i", "-e", "FLEET_PROJECT=proj:a", "-e", "FLEET_STEP=s1"]
+        )
+        claude = json.loads((self.root / "claude.json").read_text())
+        self.assertEqual(claude[4:], ["--settings", settings, "--", "go"])
+        self.assertEqual(self.project()["steps"][0]["state"], "busy")
+
+
 class FakeAdapter:
     def __init__(self, ofs: Any) -> None:
         self.ofs = ofs
-        self.tasks: Dict[str, Any] = {}
+        self.tasks: Dict[str, Obj] = {}
+        self.projects: Dict[str, Obj] = {}
+        self.errors: List[str] = []
+
+    def find(self, kind: str, key: str) -> Optional[Obj]:
+        pool = self.projects if kind == "project" else self.tasks
+        same = [o for o in pool.values() if self.ofs.note_key(o.note) == key]
+        return next((o for o in same if not o.completed), same[0] if same else None)
 
     def list_tasks(self) -> List[Any]:
-        return [self.ofs.OFTask(**vars(t)) for t in self.tasks.values()]
+        keyed = {self.ofs.note_key(p.note): p for p in self.projects.values()}
+        keyed.pop("", None)
+        out = []
+        for o in list(self.projects.values()) + list(self.tasks.values()):
+            if o.kind == "project" and not self.ofs.note_key(o.note):
+                continue
+            owner = keyed.get(o.project) if o.kind == "task" else None
+            out.append(
+                self.ofs.OFTask(
+                    id=o.id,
+                    name=o.name,
+                    note=o.note,
+                    completed=o.completed,
+                    done_at=o.done_at,
+                    flagged=o.flagged,
+                    tags=[t.split("/")[-1] for t in o.tags],
+                    project=owner.name if owner else o.project,
+                    project_key=o.project if owner else "",
+                    kind=o.kind,
+                )
+            )
+        return out
 
-    def upsert(self, key: str, name: str, note: str, tag: str, flagged: bool, project: str) -> str:
-        same = [t for t in self.tasks.values() if self.ofs.note_key(t.note) == key]
-        if same:
-            task = next((t for t in same if not t.completed), same[0])
-            if task.completed:
-                task.completed, task.done_at, task.note = False, "", note
-        else:
-            task = self.ofs.OFTask(id="t{}".format(len(self.tasks) + 1), name=name, note=note)
-            task.project = project
-            self.tasks[task.id] = task
-        task.name, task.flagged = name, flagged
-        task.tags = [t for t in task.tags if not t.startswith("fleet-")] + ([tag] if tag else [])
-        return str(task.id)
+    def agents(self) -> None:
+        if not any(p.name == self.ofs.PROJECT for p in self.projects.values()):
+            self.projects["p0"] = Obj("p0", self.ofs.PROJECT, kind="project", project="Fleet")
+
+    def upsert(self, specs: List[Any]) -> List[str]:
+        failed = len(self.errors)
+        for s in specs:
+            o = self.find(s.kind, s.key)
+            if s.kind == "project":
+                if o is None:
+                    o = Obj("p{}".format(len(self.projects) + 1), s.name, kind="project")
+                    self.projects[o.id] = o
+                o.project, o.status = s.folder, s.status
+            else:
+                if o is not None and o.completed and s.status == "active":
+                    o.status, o.done_at, o.note = "active", "", s.note
+                if o is None:
+                    if s.project == self.ofs.PROJECT:
+                        self.agents()
+                    elif s.project and self.find("project", s.project) is None:
+                        self.errors.append(s.key)
+                        continue
+                    o = Obj("t{}".format(len(self.tasks) + 1), s.name, project=s.project)
+                    self.tasks[o.id] = o
+            cut = re.search(r"^[ \t]*answer:", o.note, re.M)
+            at = cut.start() if cut else 0
+            kept = o.note[at:] if at else ""
+            o.note = s.note + "\n" + kept if kept else s.note
+            o.name, o.flagged, o.tags = s.name, s.flagged, list(s.tags)
+            o.due = o.due if s.due is None else s.due
+            o.defer = o.defer if s.defer is None else s.defer
+            if s.kind == "task" and s.status in ("done", "dropped") and not o.completed:
+                o.status, o.done_at = s.status, fl.now()
+        return self.errors[failed:]
 
     def complete(self, of_id: str) -> None:
         self.tick(self.tasks[of_id], fl.now())
 
-    def tick(self, task: Any, at: str) -> None:
-        task.completed, task.done_at = True, at
+    def tick(self, task: Obj, at: str, status: str = "done") -> None:
+        task.status, task.done_at = status, at
 
 
 class OfSyncTest(FleetCase):
@@ -511,7 +764,7 @@ class OfSyncTest(FleetCase):
         self.ofs.sync(self.of, self.state)
         return list(fl.read(fl.fleet_dir() / "inbox" / "mac.jsonl"))
 
-    def task(self, key: str) -> Any:
+    def task(self, key: str) -> Obj:
         return next(t for t in self.of.tasks.values() if self.ofs.note_key(t.note) == key)
 
     def test_rows_become_agent_tasks(self) -> None:
@@ -524,6 +777,9 @@ class OfSyncTest(FleetCase):
         self.assertEqual(
             (a.name, a.tags, a.flagged, a.project),
             ("[busy] alpha build", ["fleet-busy"], False, "Agents"),
+        )
+        self.assertEqual(
+            [(p.name, p.project) for p in self.of.projects.values()], [("Agents", "Fleet")]
         )
         self.assertEqual((b.name, b.tags, b.flagged), ("[ask] beta pick one", ["fleet-ask"], True))
         self.assertEqual(len(self.of.tasks), 2)
@@ -545,8 +801,7 @@ class OfSyncTest(FleetCase):
 
         self.task("a").note += "\nanswer: use the second"
         self.of.tick(self.task("b"), "2026-01-01T00:00:00Z")
-        new = self.ofs.OFTask(id="u1", name="Write the report", note="by Friday", tags=["agent"])
-        self.of.tasks["u1"] = new
+        self.of.tasks["u1"] = Obj("u1", "Write the report", note="by Friday", tags=["agent"])
         first = self.sync()
         self.assertEqual(
             sorted((i["id"], i["kind"], i["row"], i["text"]) for i in first),
@@ -643,6 +898,50 @@ class OfSyncTest(FleetCase):
         self.assertEqual([i["id"] for i in self.sync()][seen:], ["of:t1:2999-01-01T00:00:30Z"])
         self.assertEqual(len(self.of.tasks), 1)
 
+    def test_failed_reopen_keeps_the_baseline(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2026-01-01T00:00:00Z"})
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-01T00:00:05Z", "dropped")
+        first = self.sync()
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2999-01-01T00:00:00Z"})
+        with mock.patch.object(self.of, "upsert", return_value=["a"]):
+            self.assertEqual(self.sync(), first)
+        self.assertEqual(self.sync(), first)
+        self.assertEqual(self.task("a").status, "active")
+
+    def test_raised_reopen_keeps_the_baseline(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2026-01-01T00:00:00Z"})
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-01T00:00:05Z")
+        first = self.sync()
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2999-01-01T00:00:00Z"})
+        late = RuntimeError("osascript upsert timed out after 30 s")
+        with mock.patch.object(self.of, "upsert", side_effect=late):
+            with self.assertRaises(RuntimeError):
+                self.sync()
+        self.assertEqual(self.sync(), first)
+        self.assertFalse(self.task("a").completed)
+
+    def test_tasks_closed_with_their_project_send_only_the_project_tick(self) -> None:
+        for pid in ("proj:a", "proj:b"):
+            self.cli("project", "set", "--id", pid, "--title", pid)
+            self.cli("project", "step", "--project", pid, "--id", "s1", "--title", "S1")
+        fl.append(fl.outbox_path(), {"id": "w1", "state": "busy", "project": "proj:a"})
+        self.sync()
+        self.cli("project", "set", "--id", "proj:b", "--status", "dropped")
+        self.sync()
+        proj = self.of.find("project", "proj:a")
+        assert proj is not None
+        # OmniFocus may stamp the open tasks when their project closes.
+        for obj in [proj] + list(self.of.tasks.values()):
+            if not obj.completed:
+                self.of.tick(obj, "2026-12-09T00:00:00Z")
+        sent = self.sync()
+        self.assertEqual([(i["kind"], i["row"]) for i in sent], [("complete", "proj:a")])
+        self.assertEqual(self.sync(), sent)
+
     def test_tick_counts_when_the_row_moved_or_the_mac_clock_is_behind(self) -> None:
         out = fl.outbox_path()
         fl.append(out, {"id": "a", "state": "ask", "need": "", "at": "2026-01-01T00:00:05Z"})
@@ -673,6 +972,324 @@ class OfSyncTest(FleetCase):
             self.assertEqual(self.ofs.main(), 1)
         self.assertEqual(run.call_args[1]["timeout"], 30)
         self.assertIn("osascript list timed out after 30 s", err.getvalue())
+
+    def cli(self, *argv: str, at: Optional[str] = None) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        with mock.patch.object(fl, "now", return_value=at or fl.now()):
+            self.assertEqual(cli.main(list(argv)), 0)
+
+    def step(self, sid: str, *argv: str, at: Optional[str] = None) -> None:
+        self.cli("project", "step", "--project", "proj:a", "--id", sid, *argv, at=at)
+
+    def test_projects_steps_and_bound_rows_land_in_their_project(self) -> None:
+        self.cli(
+            *["project", "set", "--id", "proj:a", "--title", "Ship X", "--folder", "Fleet/Reviews"]
+            + ["--tag", "person/alice", "--tag", "kind/review", "--flagged", "--status", "hold"]
+            + ["--due", "2026-12-10", "--defer", "2026-12-01", "--note", "two of three"]
+        )
+        self.step("s1", "--title", "Review", "--tag", "person/bob", "--due", "2026-12-11")
+        self.step("s1", "--state", "busy", "--need", "reading")
+        self.step("s2", "--title", "Post reply", "--state", "ask", "--need", "ok to post?")
+        self.step("s3", "--title", "Old", "--state", "done")
+        out = fl.outbox_path()
+        fl.append(out, {"id": "w1", "state": "busy", "agent": "claude", "need": "build"})
+        fl.append(out, {"id": "w1", "state": "busy", "agent": "claude", "project": "proj:a"})
+        fl.append(out, {"id": "w2", "state": "ask", "folder": "/w/beta", "project": ""})
+        fl.append(out, {"id": "w3", "state": "busy", "folder": "/w/c", "project": "proj:zz"})
+        self.assertEqual(self.sync(), [])
+
+        proj = self.of.find("project", "proj:a")
+        assert proj is not None
+        self.assertEqual(
+            (proj.name, proj.project, proj.status, proj.tags, proj.flagged, proj.due, proj.defer),
+            (
+                "Ship X",
+                "Fleet/Reviews",
+                "hold",
+                ["person/alice", "kind/review"],
+                True,
+                "2026-12-10",
+                "2026-12-01",
+            ),
+        )
+        self.assertEqual(proj.note, "fleet:proj:a\ntwo of three")
+        s1, s2 = self.task("proj:a#s1"), self.task("proj:a#s2")
+        self.assertEqual(
+            (s1.name, s1.project, s1.tags, s1.flagged, s1.due, s1.note),
+            (
+                "Review",
+                "proj:a",
+                ["person/bob", "fleet-busy"],
+                False,
+                "2026-12-11",
+                "fleet:proj:a#s1\nreading",
+            ),
+        )
+        self.assertEqual((s2.tags, s2.flagged, s2.status), (["fleet-ask"], True, "active"))
+        self.assertIsNone(self.of.find("task", "proj:a#s3"))
+        where = {k: (self.task(k).name, self.task(k).project) for k in ("w1", "w2", "w3")}
+        self.assertEqual(
+            where,
+            {
+                "w1": ("[busy] claude", "proj:a"),
+                "w2": ("[ask] beta", "Agents"),
+                "w3": ("[busy] c", "Agents"),
+            },
+        )
+
+        self.step("s1", "--state", "done")
+        self.step("s2", "--state", "dropped")
+        self.cli("project", "set", "--id", "proj:a", "--status", "done")
+        for _ in range(2):
+            self.assertEqual(self.sync(), [])
+        self.assertEqual((s1.status, s2.status, proj.status), ("done", "dropped", "done"))
+        self.assertEqual(json.loads(self.state.read_text())["closed"]["proj:a#s1"], "")
+
+    def test_read_back_of_steps_projects_and_user_tasks(self) -> None:
+        self.cli("project", "set", "--id", "proj:a", "--title", "A")
+        self.cli("project", "set", "--id", "proj:b", "--title", "B")
+        self.step("s1", "--title", "One", "--state", "busy")
+        self.step("s2", "--title", "Two")
+        self.sync()
+        pb = self.of.find("project", "proj:b")
+        assert pb is not None
+        self.of.tick(self.task("proj:a#s1"), "2026-01-01T00:00:01Z")
+        self.of.tick(pb, "2026-01-01T00:00:02Z", "dropped")
+        self.task("proj:a#s2").note += "\nanswer: plan B"
+        self.of.tasks["u1"] = Obj("u1", "Also docs", note="see wiki", project="proj:a")
+        self.of.tasks["u2"] = Obj("u2", "Tagged", project="proj:a", tags=["agent"])
+        self.of.tasks["u3"] = Obj("u3", "Done", project="proj:a", status="done")
+        first = self.sync()
+        self.assertEqual(
+            sorted((i["id"], i["kind"], i["row"], i["folder"], i["text"]) for i in first),
+            [
+                ("answer:proj:a#s2:1", "answer", "proj:a#s2", "", "plan B"),
+                ("of:p1:2026-01-01T00:00:02Z", "complete", "proj:b", "", "B"),
+                ("of:t1:2026-01-01T00:00:01Z", "complete", "proj:a#s1", "", "One"),
+                ("of:u1", "task", "proj:a", "", "Also docs\nsee wiki"),
+                ("of:u2", "task", "proj:a", "", "Tagged"),
+            ],
+        )
+        self.assertEqual(self.task("proj:a#s2").note, "fleet:proj:a#s2\nanswer: plan B")
+        self.assertEqual(self.sync(), first)
+
+        self.cli(
+            "project", "set", "--id", "proj:b", "--note", "progress", at="2999-01-01T00:00:00Z"
+        )
+        self.step("s1", "--need", "still going", at="2999-01-01T00:00:00Z")
+        self.assertEqual(self.sync(), first)
+        self.assertEqual((pb.status, self.task("proj:a#s1").status), ("dropped", "done"))
+
+        self.cli("project", "set", "--id", "proj:b", "--status", "hold", at="2999-01-01T00:00:01Z")
+        self.step("s1", "--state", "todo", at="2999-01-01T00:00:01Z")
+        self.assertEqual(self.sync(), first)
+        self.assertEqual((pb.status, self.task("proj:a#s1").status), ("hold", "active"))
+        self.assertEqual(len(self.of.tasks), 5)
+
+    def test_osascript_adapter_batches_and_logs_item_errors(self) -> None:
+        replies = [
+            json.dumps({"tasks": [{"id": "x", "name": "n", "kind": "project"}], "errors": ["e1"]}),
+            json.dumps({"errors": ["proj:a#s1: no OmniFocus project"], "failed": ["proj:a#s1"]}),
+        ]
+        done = [subprocess.CompletedProcess([], 0, stdout=r, stderr="") for r in replies]
+        err = io.StringIO()
+        osa = self.ofs.OsaAdapter()
+        spec = self.ofs.Spec("proj:a#s1", "One", "fleet:proj:a#s1", project="proj:a", due="")
+        with mock.patch.object(
+            self.ofs.subprocess, "run", side_effect=done
+        ) as run, contextlib.redirect_stderr(err):
+            tasks = osa.list_tasks()
+            self.assertEqual(osa.upsert([spec]), ["proj:a#s1"])
+        self.assertEqual([(t.id, t.kind) for t in tasks], [("x", "project")])
+        script = run.call_args[0][0][-1]
+        req = json.loads(script.rsplit("})(", 1)[1].rsplit(")", 1)[0])
+        self.assertEqual((req["op"], req["agents"], req["fleet"]), ("upsert", "Agents", "Fleet"))
+        self.assertEqual(
+            req["specs"],
+            [
+                {
+                    "key": "proj:a#s1",
+                    "name": "One",
+                    "note": "fleet:proj:a#s1",
+                    "kind": "task",
+                    "tags": [],
+                    "flagged": False,
+                    "status": "active",
+                    "project": "proj:a",
+                    "folder": "",
+                    "due": "",
+                }
+            ],
+        )
+        self.assertEqual(
+            [line.split(" ", 1)[1] for line in err.getvalue().splitlines()],
+            ["of-sync: e1", "of-sync: proj:a#s1: no OmniFocus project"],
+        )
+
+
+OMNI_STUB = r"""
+let seq = 0;
+const all = { folder: [], project: [], task: [], tag: [] };
+const named = (list, n) => list.find((x) => x.name === n) || null;
+class Obj {
+  constructor(name, kind) {
+    this.id = { primaryKey: kind[0] + ++seq };
+    Object.assign(this, { name, note: "", flagged: false, tags: [], dueDate: null });
+    this.deferDate = null;
+    all[kind].push(this);
+  }
+  addTags(list) { this.tags = this.tags.concat(list); }
+  removeTags(list) { this.tags = this.tags.filter((t) => !list.includes(t)); }
+}
+class Folder extends Obj {
+  constructor(n, parent) { super(n, "folder"); this.parent = parent || null; }
+  folderNamed(n) { return named(all.folder.filter((f) => f.parent === this), n); }
+  projectNamed(n) { return named(all.project.filter((p) => p.parentFolder === this), n); }
+}
+class Tag extends Obj {
+  constructor(n, parent) { super(n, "tag"); this.parent = parent || null; }
+  tagNamed(n) { return named(all.tag.filter((t) => t.parent === this), n); }
+}
+class Task extends Obj {
+  constructor(n, where) {
+    super(n, "task");
+    this.containingProject = where instanceof Project ? where : null;
+    Object.assign(this, { project: null, completed: false, completionDate: null });
+    this.dropDate = null;
+  }
+  markComplete() { this.completed = true; this.completionDate = new Date(0); }
+  markIncomplete() { this.completed = false; this.completionDate = null; }
+  drop(everyRepeat) { this.dropDate = new Date(0); }
+  set active(on) { if (on) { this.dropDate = null; } }
+  static byIdentifier(id) { return all.task.find((t) => t.id.primaryKey === id) || null; }
+}
+class Project extends Obj {
+  constructor(n, folder) {
+    super(n, "project");
+    Object.assign(this, { parentFolder: folder || null, status: "active", completionDate: null });
+    const root = new Task(n, this);
+    root.project = this;
+    Object.defineProperty(root, "note", { get: () => this.note, set: (v) => {} });
+  }
+}
+Project.Status = { Active: "active", OnHold: "hold", Done: "done", Dropped: "dropped" };
+const inbox = { ending: "inbox" };
+const library = { ending: "top" };
+const folderNamed = (n) => named(all.folder.filter((f) => !f.parent), n);
+const tagNamed = (n) => named(all.tag.filter((t) => !t.parent), n);
+const projectNamed = (n) => named(all.project.filter((p) => !p.parentFolder), n);
+function moveSections(list, where) {
+  list.forEach((p) => { p.parentFolder = where === library.ending ? null : where; });
+}
+Object.defineProperty(globalThis, "flattenedProjects", { get: () => all.project.slice() });
+Object.defineProperty(globalThis, "flattenedTasks", { get: () => all.task.slice() });
+const path = (o) => (o && o.parent ? path(o.parent) + "/" : "") + (o ? o.name : "");
+function world() {
+  return {
+    folders: all.folder.map(path).sort(),
+    projects: all.project.map((p) => [p.name, path(p.parentFolder), p.status, p.flagged,
+      p.tags.map(path), p.dueDate && p.dueDate.getDate(), p.deferDate, p.note]),
+    tasks: all.task.filter((t) => !t.project).map((t) => [t.name,
+      t.containingProject ? t.containingProject.name : "", t.tags.map(path), t.flagged,
+      t.completed, !!t.dropDate, t.note]),
+  };
+}
+new Project("Agents");
+const out = [];
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class OmniScriptTest(FleetCase):
+    def run_js(self, *reqs: Dict[str, Any]) -> List[Any]:
+        ofs = load_of_sync()
+        calls = "".join(
+            "out.push({});\n".format(ofs.OMNI_JS.replace("__REQ__", json.dumps(r))) for r in reqs
+        )
+        script = OMNI_STUB + calls + "out.push(JSON.stringify(world()));\n"
+        script += "console.log(JSON.stringify(out));\n"
+        done = subprocess.run(["node", "-"], input=script, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return [json.loads(r) if r else r for r in json.loads(done.stdout)]
+
+    def test_upsert_builds_folders_projects_tags_and_reports_bad_items(self) -> None:
+        proj: Dict[str, Any] = {
+            "key": "proj:a",
+            "kind": "project",
+            "name": "Ship",
+            "note": "fleet:proj:a\nhalf",
+        }
+        proj.update(tags=["person/alice"], flagged=True, status="hold", folder="Fleet/Reviews")
+        proj.update(due="2026-12-10", defer="")
+        step: Dict[str, Any] = {
+            "key": "proj:a#s1",
+            "name": "Review",
+            "note": "fleet:proj:a#s1",
+            "flagged": False,
+        }
+        step.update(tags=["person/bob", "fleet-busy"], status="active", project="proj:a")
+        row: Dict[str, Any] = {
+            "key": "w1",
+            "name": "[ask] beta",
+            "note": "fleet:w1",
+            "tags": ["fleet-ask"],
+        }
+        row.update(flagged=True, status="active", project="Agents")
+        item: Dict[str, Any] = {
+            "key": "slack:C:1",
+            "name": "triage",
+            "note": "fleet:slack:C:1",
+            "tags": [],
+        }
+        item.update(flagged=False, status="active", project="")
+        bad = dict(step, key="proj:zz#s1", project="proj:zz")
+        gone = dict(step, key="proj:a#s2", name="Old", note="fleet:proj:a#s2", status="dropped")
+        gone["tags"] = ["fleet-dropped"]
+        specs = [proj, bad, step, row, item, gone]
+        up = {"op": "upsert", "agents": "Agents", "fleet": "Fleet", "specs": specs}
+        later = dict(up, specs=[dict(proj, status="done"), dict(step, status="done")])
+        first, again, listed, done, world = self.run_js(
+            up, up, {"op": "list", "newTag": "agent"}, later
+        )
+        self.assertEqual(
+            first,
+            {
+                "errors": ["proj:zz#s1: Error: no OmniFocus project for proj:zz"],
+                "failed": ["proj:zz#s1"],
+            },
+        )
+        self.assertEqual(again, first)
+        self.assertEqual(done, {"errors": [], "failed": []})
+        self.assertEqual(world["folders"], ["Fleet", "Fleet/Reviews"])
+        self.assertEqual(
+            world["projects"],
+            [
+                ["Agents", "Fleet", "active", False, [], None, None, ""],
+                ["Ship", "Fleet/Reviews", "done", True, ["person/alice"], 10, None, proj["note"]],
+            ],
+        )
+        self.assertEqual(
+            world["tasks"],
+            [
+                ["Review", "Ship", ["person/bob", "fleet-busy"], False, True, False, step["note"]],
+                ["[ask] beta", "Agents", ["fleet-ask"], True, False, False, "fleet:w1"],
+                ["triage", "", [], False, False, False, "fleet:slack:C:1"],
+                ["Old", "Ship", ["fleet-dropped"], False, False, True, gone["note"]],
+            ],
+        )
+        self.assertEqual(listed["errors"], [])
+        self.assertEqual(
+            sorted((t["name"], t.get("kind", "task"), t["completed"]) for t in listed["tasks"]),
+            [
+                ("Old", "task", True),
+                ("Review", "task", False),
+                ("Ship", "project", False),
+                ("[ask] beta", "task", False),
+                ("triage", "task", False),
+            ],
+        )
+        review = next(t for t in listed["tasks"] if t["name"] == "Review")
+        self.assertEqual((review["project"], review["project_key"]), ("Ship", "proj:a"))
 
 
 if __name__ == "__main__":
