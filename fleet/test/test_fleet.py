@@ -1119,6 +1119,15 @@ class OfSyncTest(FleetCase):
         self.assertEqual(self.sync(), [])
         self.assertNotIn("legacy", json.loads(self.state.read_text()))
 
+    def test_the_first_state_format_with_a_closed_list_loads(self) -> None:
+        fl.append(fl.outbox_path(), {"id": "a", "state": "ask", "need": ""})
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-01T00:00:03Z")
+        old = {"answers": {}, "closed": ["a", "gone"], "sent": ["of:t1"]}
+        self.state.write_text(json.dumps(old))
+        self.assertEqual(self.sync(), [])
+        self.assertEqual(list(json.loads(self.state.read_text())["closed"]), ["a"])
+
     def test_osascript_timeout_is_logged_error(self) -> None:
         late = subprocess.TimeoutExpired(["osascript"], 30)
         err = io.StringIO()

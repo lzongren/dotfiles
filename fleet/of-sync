@@ -279,7 +279,11 @@ def load_state(path: Path, live: Dict[str, str]) -> Dict[str, Any]:
     except (OSError, ValueError):
         old = {}
     answers = {k: v for k, v in old.get("answers", {}).items() if k in live}
-    closed = {k: v for k, v in old.get("closed", {}).items() if k in live}
+    was = old.get("closed", {})
+    # The first state format kept `closed` as a list of keys: closed as of now.
+    if isinstance(was, list):
+        was = {k: live[k] for k in was if k in live}
+    closed = {k: v for k, v in was.items() if k in live}
     return {"answers": answers, "closed": closed, "legacy": "sent" in old}
 
 
