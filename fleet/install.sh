@@ -47,21 +47,27 @@ fi
 
 [ "$(uname -s)" = "Darwin" ] || exit 0
 
-if [ -f "$PLIST" ]; then
-  echo "launchd: $PLIST exists"
-else
-  run mkdir -p "$(dirname "$PLIST")"
-  write "$PLIST" "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+# launchd jobs may not read ~/Documents, ~/Desktop or iCloud folders (macOS privacy), so the
+# job runs a copy outside them.
+RUNTIME="$HOME/.local/share/fleet-of-sync"
+run mkdir -p "$RUNTIME" "$(dirname "$PLIST")"
+run cp "$HERE/of-sync" "$HERE/fleetlib.py" "$RUNTIME/"
+want="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
 <plist version=\"1.0\">
 <dict>
   <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>/usr/bin/python3</string><string>$HERE/of-sync</string></array>
+  <key>ProgramArguments</key><array><string>/usr/bin/python3</string><string>$RUNTIME/of-sync</string></array>
   <key>StartInterval</key><integer>60</integer>
   <key>StandardErrorPath</key><string>$HOME/Library/Logs/fleet-of-sync.log</string>
 </dict>
 </plist>
 "
+if [ -f "$PLIST" ] && [ "$(cat "$PLIST")" = "$(printf '%s' "$want")" ]; then
+  echo "launchd: $PLIST up to date"
+else
+  [ -f "$PLIST" ] && run launchctl unload "$PLIST"
+  write "$PLIST" "$want"
   run launchctl load -w "$PLIST"
 fi
 

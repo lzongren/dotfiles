@@ -252,6 +252,22 @@ class PluginTest(FleetCase):
         self.assertNotIn("load the hooks plugin", done.stdout)
         self.assertEqual(self.settings.read_text(), "{}")
 
+    def test_install_on_mac_runs_of_sync_from_a_copy(self) -> None:
+        shims = self.root / "shims"
+        shims.mkdir()
+        (shims / "uname").write_text("#!/bin/sh\necho Darwin\n")
+        (shims / "uname").chmod(0o755)
+        home = self.root / "home"
+        env = dict(os.environ, HOME=str(home), CODEX_HOME=str(self.root / "none"))
+        env["PATH"] = "{}:{}".format(shims, env["PATH"])
+        argv = [str(HERE / "install.sh"), "--dry-run"]
+        done = subprocess.run(argv, env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        runtime = home / ".local/share/fleet-of-sync"
+        want = "+ cp {0}/of-sync {0}/fleetlib.py {1}/".format(HERE, runtime)
+        self.assertIn(want, done.stdout.splitlines())
+        self.assertIn("+ launchctl load -w", done.stdout)
+
 
 class HookTest(FleetCase):
     def hook(self, payload: Dict[str, Any], **env: str) -> fl.Row:
