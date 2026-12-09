@@ -25,7 +25,7 @@ MARKS = ("DONE:", "ASK:", "NEXT:")
 NOTE_MAX = 1500
 MAX_STEPS = 20
 STEP_STATES = ["todo", "busy", "ask", "done", "dropped"]
-STEP_KINDS = ["work", "review-fix", "deploy", "monitor", "feedback", "ask"]
+STEP_KINDS = ["work", "review-fix", "deploy", "monitor", "feedback", "ask", "wait"]
 PHASES = ["build", "review", "merged", "deploying", "monitoring", "done"]
 LINK_KINDS = ["cr", "pr", "pipeline", "ticket", "slack"]
 MAX_LINKS = 10
@@ -255,6 +255,13 @@ def fit(project: fl.Row) -> fl.Row:
     return project
 
 
+def checked_tags(tags: List[str]) -> List[str]:
+    # The guard reads allow/* tags as grants, so only the lead may write them.
+    if any(t.startswith("allow/") for t in tags) and os.environ.get("FLEET_ROLE") != "lead":
+        sys.exit("fleet: only the lead (FLEET_ROLE=lead) sets allow/ tags")
+    return [t for t in tags if t]
+
+
 def cmd_project_set(args: argparse.Namespace) -> int:
     def change(old: Optional[fl.Row]) -> fl.Row:
         if old is None and args.title is None:
@@ -280,7 +287,7 @@ def cmd_project_set(args: argparse.Namespace) -> int:
             if getattr(args, key) is not None:
                 rec[key] = getattr(args, key)
         if args.tag is not None:
-            rec["tags"] = [t for t in args.tag if t]
+            rec["tags"] = checked_tags(args.tag)
         items: List[str] = list(rec.get("items") or [])
         for item in args.item:
             if item not in items:
@@ -325,7 +332,7 @@ def cmd_project_step(args: argparse.Namespace) -> int:
     fields = {k: getattr(args, k) for k in STEP_FIELDS}
     fields = {k: v for k, v in fields.items() if v is not None}
     if args.tag is not None:
-        fields["tags"] = [t for t in args.tag if t]
+        fields["tags"] = checked_tags(args.tag)
     fl.update(fl.projects_path(), args.project, step_change(args.project, args.id, fields))
     return 0
 

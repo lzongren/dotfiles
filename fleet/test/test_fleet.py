@@ -845,6 +845,24 @@ class ProjectTest(FleetCase):
             self.assertEqual(cli.main(["ask"] + list(argv)), 0)
         return out.getvalue()
 
+    def test_only_the_lead_sets_allow_tags_and_wait_is_a_step_kind(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["project", "step", "--project", "proj:a", "--id", "s1", "--tag", "allow/self-dm"]
+        for role in ("worker", "plead", ""):
+            got = self.fleet(*step, env={"FLEET_ROLE": role})
+            self.assertNotEqual(got.returncode, 0, role)
+            self.assertIn("only the lead", got.stderr)
+        tag = ["project", "set", "--id", "proj:a", "--tag", "allow/x"]
+        self.assertNotEqual(self.fleet(*tag, env={"FLEET_ROLE": "worker"}).returncode, 0)
+        self.assertEqual(
+            self.fleet(
+                *step, "--title", "W", "--kind", "wait", env={"FLEET_ROLE": "lead"}
+            ).returncode,
+            0,
+        )
+        (got,) = json.loads(self.fleet("projects", "--json").stdout)[0]["steps"]
+        self.assertEqual((got["tags"], got["kind"]), (["allow/self-dm"], "wait"))
+
     def test_step_rec_answer_and_waiting_on_round_trip(self) -> None:
         self.ok("project", "set", "--id", "proj:a", "--title", "A")
         step = ["project", "step", "--project", "proj:a", "--id", "s1"]
