@@ -33,9 +33,15 @@ MAX_LINKS = 10
 TEXT_MAX = 10000
 SET_FIELDS = ("title", "folder", "status", "note", "flagged", "due", "defer", "phase", "owner")
 STEP_FIELDS = ("title", "state", "due", "need", "kind", "session", "rec", "answer", "waiting_on")
-STEP_TEXT = ("need", "rec", "answer")
+STEP_TEXT = ("need", "rec", "answer", "checked")
 CLOSED = ("done", "dropped")
 ASK_MAX = 600
+PROOF_MAX = 300
+PROOF_COUNT = 5
+PROOF_FORM = re.compile(r"https?://\S|\S:\d|\S\s*->\s*\S")
+HOW_TO_ANSWER = (
+    "answer: reply to this self-DM message, or tick in OmniFocus = rec, or note 'answer: ...'"
+)
 ASKS_SHOWN = 5
 PAGE_ASKS = 20
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -242,17 +248,50 @@ def size(row: fl.Row) -> int:
     return len(json.dumps(row, ensure_ascii=False).encode()) + 1
 
 
-def fit(project: fl.Row) -> fl.Row:
-    project["note"] = str(project.get("note", ""))[:NOTE_MAX]
-    cuts = [(project, "note")]
-    cuts += [(step, key) for step in project["steps"] for key in STEP_TEXT if step.get(key)]
-    while size(project) >= fl.MAX_LINE:
+def shrink(rec: fl.Row, cuts: List[Tuple[Any, Any]]) -> fl.Row:
+    """Cut the longest of the (dict, key) or (list, index) texts until rec fits in one line."""
+    while size(rec) >= fl.MAX_LINE:
         obj, key = max(cuts, key=lambda c: len(c[0][c[1]]))
         if not obj[key]:
-            sys.exit("fleet: project {} does not fit in one line".format(project["id"]))
-        over = size(project) - fl.MAX_LINE + 1
+            sys.exit("fleet: {} does not fit in one line".format(rec["id"]))
+        over = size(rec) - fl.MAX_LINE + 1
         obj[key] = obj[key][: max(len(obj[key]) // 2, len(obj[key]) - over)]
-    return project
+    return rec
+
+
+def evidence_cuts(rec: fl.Row) -> List[Tuple[Any, Any]]:
+    found = rec.get("evidence") or []
+    return [(found, n) for n in range(len(found))]
+
+
+def fit(project: fl.Row) -> fl.Row:
+    project["note"] = str(project.get("note", ""))[:NOTE_MAX]
+    cuts: List[Tuple[Any, Any]] = [(project, "note")]
+    for step in project["steps"]:
+        cuts += [(step, key) for key in STEP_TEXT if step.get(key)] + evidence_cuts(step)
+    return shrink(project, cuts)
+
+
+def proof(evidence: Optional[List[str]], checked: Optional[str]) -> fl.Row:
+    out: fl.Row = {}
+    if evidence is not None:
+        found = [flat(e) for e in evidence]
+        if len(found) > PROOF_COUNT:
+            refuse("at most {} --evidence".format(PROOF_COUNT))
+        for text in found:
+            if len(text) > PROOF_MAX:
+                refuse("--evidence is over {} characters".format(PROOF_MAX))
+            if not PROOF_FORM.search(text):
+                refuse("--evidence {!r} is not a URL, a path:line or 'cmd -> result'".format(text))
+        out["evidence"] = found
+    if checked is not None:
+        text = flat(checked)
+        if not text:
+            refuse("--checked is empty: say what you opened or re-ran and what it showed")
+        if len(text) > PROOF_MAX:
+            refuse("--checked is over {} characters".format(PROOF_MAX))
+        out["checked"] = text
+    return out
 
 
 RANK = {"worker": 0, "plead": 1, "lead": 2}
@@ -374,11 +413,27 @@ def step_change(pid: str, sid: str, fields: Dict[str, Any]) -> Callable[[Optiona
     return change
 
 
+def crew_busy(project: str, step_id: str, session: Optional[str], kind: Optional[str]) -> None:
+    """Exit unless a busy step has a crew session that is not the lead's own (wait steps pass)."""
+    proj = fl.fold(fl.read(fl.projects_path())).get(project) or {}
+    steps: List[fl.Row] = proj.get("steps") or []
+    step: fl.Row = next((s for s in steps if s.get("id") == step_id), {})
+    if (kind or step.get("kind")) == "wait":
+        return
+    sid = session or step.get("session")
+    row = fl.fold_dir("outbox").get(str(sid)) if sid else None
+    if not sid or (row or {}).get("role") == "lead":
+        sys.exit("fleet: a busy step needs a crew session: dispatch a worker or a project lead")
+
+
 def cmd_project_step(args: argparse.Namespace) -> int:
     fields = {k: getattr(args, k) for k in STEP_FIELDS}
     fields = {k: v for k, v in fields.items() if v is not None}
     if args.tag is not None:
         fields["tags"] = checked_tags(args.tag)
+    fields.update(proof(args.evidence, args.checked))
+    if fields.get("state") == "busy" and agent_env().get("FLEET_ROLE"):
+        crew_busy(args.project, args.id, fields.get("session"), fields.get("kind"))
     fl.update(fl.projects_path(), args.project, step_change(args.project, args.id, fields))
     return 0
 
@@ -481,7 +536,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     item.setdefault("text", text)
     fl.append(fl.inbox_path(), item)
     if args.step:
-        fields = {"state": "busy", "session": sid, "folder": folder}
+        fields = {"state": "busy", "session": sid, "folder": folder, "name": name}
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     print(sid)
     return 0
@@ -559,15 +614,20 @@ def all_asks() -> List[fl.Row]:
     return sorted(asks, key=lambda a: str(a.get("at", "")))
 
 
-def ask_line(ask: fl.Row) -> str:
+def ask_line(ask: fl.Row, full: bool = False) -> str:
     text = "ASK {}#{}: {} (rec: {}) {}".format(
         ask.get("project"),
         ask.get("step"),
         flat(ask.get("question")),
         flat(ask.get("rec")),
         flat(ask.get("link")),
-    )
-    return text.rstrip()
+    ).rstrip()
+    if not full:
+        return text
+    shown = [one_line(e, 120) for e in (ask.get("evidence") or [])[:2]]
+    more = len(ask.get("evidence") or []) - len(shown)
+    parts = [text, "evidence: " + "; ".join(shown) + (" (+{})".format(more) if more else "")]
+    return " | ".join(parts + ["checked: " + flat(ask.get("checked")), HOW_TO_ANSWER])
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
@@ -579,6 +639,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         refuse("question is over {} characters".format(ASK_MAX))
     if not rec:
         refuse("ask needs a non-empty --rec")
+    shown = proof(args.evidence, args.checked)
     seen = same_question(question)
     # fit() may cut a stored need; the asks log keeps the full question.
     asked = {(a.get("project"), a.get("step")): a.get("question") for a in all_asks()}
@@ -589,7 +650,10 @@ def cmd_ask(args: argparse.Namespace) -> int:
             texts = (step.get("need"), asked.get((args.project, step.get("id"))))
             if step.get("state") == "ask" and seen in {same_question(str(t or "")) for t in texts}:
                 refuse("step {} asks this already; --replace to ask again".format(step.get("id")))
-        fields = {"kind": "ask", "state": "ask", "waiting_on": "user", "need": question, "rec": rec}
+        fields: fl.Row = {"kind": "ask", "state": "ask", "waiting_on": "user"}
+        fields.update(need=question, rec=rec)
+        # A copy: fit() may cut the step's entries, the asks log keeps them whole.
+        fields.update(evidence=list(shown["evidence"]), checked=shown["checked"])
         if args.title or not any(s.get("id") == args.step for s in steps):
             fields["title"] = args.title or one_line(question, 80)
         return step_change(args.project, args.step, fields)(old)
@@ -598,10 +662,14 @@ def cmd_ask(args: argparse.Namespace) -> int:
     at = fl.now()
     ask = {"v": 1, "id": "{}#{}@{}".format(args.project, args.step, at), "at": at}
     ask.update(project=args.project, step=args.step, question=question, rec=rec, link=args.link)
-    fl.append(fl.asks_path(), ask)
+    ask.update(shown)
+    fl.append(
+        fl.asks_path(),
+        shrink(ask, [(ask, k) for k in ("rec", "question", "checked")] + evidence_cuts(ask)),
+    )
     for old in all_asks()[-ASKS_SHOWN:]:
         print("{} {}".format(old.get("at", ""), ask_line(old)))
-    print(ask_line(ask))
+    print(ask_line(ask, full=True))
     return 0
 
 
@@ -782,6 +850,21 @@ PAGE_CSS = (
 )
 
 
+def cell(rec: fl.Row, key: str) -> str:
+    if key == "evidence":
+        return "<br>".join(link_html(e) for e in rec.get("evidence") or [])
+    if key == "crew":
+        return esc(rec.get("name") or fl.crew_name(rec))
+    if key == "at":
+        when = stamp(rec.get("at"))
+        if when is not None:
+            hours = (datetime.utcnow() - when).total_seconds() / 3600
+            return esc(
+                "{} ({:.0f} h ago)".format(rec.get("at"), hours) if hours >= 1 else rec["at"]
+            )
+    return esc(rec.get(key))
+
+
 def page_html(projects: List[fl.Row], rows: List[fl.Row], asks: List[fl.Row]) -> str:
     known = {str(p.get("id")) for p in projects}
     out = ["<!doctype html><html><head><meta charset=utf-8><title>fleet worklog</title>"]
@@ -792,24 +875,26 @@ def page_html(projects: List[fl.Row], rows: List[fl.Row], asks: List[fl.Row]) ->
         if str(proj.get("folder") or "") != folder:
             folder = str(proj.get("folder") or "")
             out.append("<h2>{}</h2>".format(esc(folder or "(top level)")))
-        meta = [proj.get(k) for k in ("id", "status", "phase", "owner")]
+        meta = [proj.get(k) for k in ("id", "status", "phase")]
         meta.append(" ".join(str(t) for t in proj.get("tags") or []))
         out.append("<section><h3>{}</h3>".format(esc(proj.get("title"))))
         out.append("<p class=meta>{}</p>".format(" · ".join(esc(m) for m in meta if m)))
+        out.append("<p class=meta>{}</p>".format(esc(fl.crew_line(proj, rows))))
         links = proj.get("links") or []
         cells = [[esc(x.get("kind")), esc(x.get("state")), link_html(x.get("url"))] for x in links]
         out.append(table_html(["kind", "state", "link"], cells))
-        keys = ["id", "kind", "state", "waiting_on", "need", "rec", "answer", "at"]
-        steps = [[esc(s.get(k)) for k in keys] for s in proj.get("steps") or []]
+        keys = ["id", "crew", "kind", "state", "waiting_on", "need", "rec", "evidence", "checked"]
+        keys += ["answer", "at"]
+        steps = [[cell(s, k) for k in keys] for s in proj.get("steps") or []]
         out.append(table_html(keys, steps))
-        keys = ["step", "agent", "role", "state", "need", "at"]
+        keys = ["step", "crew", "agent", "role", "state", "need", "at"]
         mine = [r for r in rows if r.get("project") == proj.get("id")]
         out.append(
-            "<h4>worklog</h4>" + table_html(keys, [[esc(r.get(k)) for k in keys] for r in mine])
+            "<h4>worklog</h4>" + table_html(keys, [[cell(r, k) for k in keys] for r in mine])
         )
         out.append("</section>")
-    keys = ["agent", "role", "state", "folder", "need", "at"]
-    other = [[esc(r.get(k)) for k in keys] for r in rows if r.get("project") not in known]
+    keys = ["crew", "agent", "role", "state", "folder", "need", "at"]
+    other = [[cell(r, k) for k in keys] for r in rows if r.get("project") not in known]
     out.append("<h2>Other sessions</h2>" + table_html(keys, other))
     cells = [
         [esc(a.get("at")), esc("{}#{}".format(a.get("project"), a.get("step")))]
@@ -864,6 +949,12 @@ def tmux_name(text: str) -> str:
     return text
 
 
+def proof_args(p: argparse.ArgumentParser, required: bool) -> None:
+    what = "a URL, a path:line or 'cmd -> result', <= {} chars; repeat for more"
+    p.add_argument("--evidence", action="append", required=required, help=what.format(PROOF_MAX))
+    p.add_argument("--checked", required=required, help="what the lead opened or re-ran herself")
+
+
 def project_parser(sub: Any) -> None:
     what = sub.add_parser("project", help="create or change a project record").add_subparsers(
         dest="what"
@@ -899,6 +990,7 @@ def project_parser(sub: Any) -> None:
     p.add_argument("--rec", help="the lead's recommendation")
     p.add_argument("--answer", help="the human's answer")
     p.add_argument("--waiting-on", type=waiter, help="lead, user or a name: who moves next")
+    proof_args(p, False)
     p.set_defaults(fn=cmd_project_step)
 
     p = what.add_parser("link", help="add or change a project link, by url")
@@ -982,6 +1074,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--title")
     p.add_argument("--link", default="")
     p.add_argument("--replace", action="store_true", help="ask again a question already open")
+    proof_args(p, True)
     p.set_defaults(fn=cmd_ask)
 
     p = sub.add_parser("metrics", help="per-day flow metrics from live and archived files")

@@ -363,8 +363,13 @@ def link_lines(proj: fl.Row) -> List[str]:
 
 def step_lines(step: fl.Row) -> List[str]:
     # One line each, so a rec that says "answer:" is not read back as the user's answer.
-    keys = (("rec", "rec"), ("waiting_on", "waiting on"))
-    return ["{}: {}".format(k, " ".join(str(step[f]).split())) for f, k in keys if step.get(f)]
+    keys = (("rec", "rec"), ("evidence", "evidence"), ("checked", "checked"))
+    out: List[str] = []
+    for f, k in keys + (("waiting_on", "waiting on"),):
+        got = step.get(f) or []
+        for text in got if isinstance(got, list) else [got]:
+            out.append("{}: {}".format(k, " ".join(str(text).split())))
+    return out
 
 
 def push(
@@ -401,10 +406,11 @@ def push(
     shown: Set[str] = set()
     for pid, proj in projects.items():
         status = str(proj.get("status") or "active")
+        links = link_lines(proj)
         spec = Spec(
             pid,
             str(proj.get("title") or pid),
-            lines("fleet:" + pid, proj.get("note"), *link_lines(proj)),
+            lines("fleet:" + pid, fl.crew_line(proj, rows.values()), proj.get("note"), *links),
             kind="project",
             tags=project_tags(proj),
             flagged=bool(proj.get("flagged")),
@@ -440,7 +446,7 @@ def push(
             continue
         project = str(row.get("project") or "")
         if project in shown:
-            label = str(row.get("agent") or "")
+            label = fl.crew_name(row) or str(row.get("agent") or "")
         else:
             project, label = PROJECT, os.path.basename(str(row.get("folder", "")).rstrip("/"))
         name = " ".join(s for s in ("[{}]".format(rstate), label, row.get("need", "")) if s)

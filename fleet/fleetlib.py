@@ -10,7 +10,7 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence
 
 Row = Dict[str, Any]
 
@@ -164,6 +164,35 @@ def compact(path: Path, over: int = COMPACT_OVER) -> bool:
                 fh.write(encode(row))
         os.replace(str(tmp), str(path))
         return True
+
+
+def crew_name(row: Row) -> str:
+    """The tmux session name in a row's link, or ""."""
+    link = str(row.get("link") or "")
+    for prefix in ("tmux:", "devbox "):
+        if link.startswith(prefix):
+            return link[len(prefix) :].split(":", 1)[0]
+    return ""
+
+
+def crew(project: Row, rows: Iterable[Row]) -> List[str]:
+    """Names of the sessions on a project: its rows not gone, then its busy steps."""
+    names: Dict[str, str] = {}
+    for row in rows:
+        if row.get("project") == project.get("id") and row.get("state") != "gone":
+            names[str(row["id"])] = crew_name(row) or str(row["id"])[:8]
+    for step in project.get("steps") or []:
+        if step.get("state") == "busy" and (step.get("session") or step.get("name")):
+            sid = str(step.get("session") or step.get("name"))
+            names[sid] = str(step.get("name") or "") or names.get(sid) or sid[:8]
+    return sorted(names.values())
+
+
+def crew_line(project: Row, rows: Iterable[Row]) -> str:
+    lead = str(project.get("owner") or "lead").split(":", 1)[-1]
+    names = crew(project, rows)
+    listed = " ({})".format(", ".join(names)) if names else ""
+    return "Lead: {} · Crew: {}{}".format(lead, len(names), listed)
 
 
 def run(argv: List[str], timeout: float = 5) -> str:

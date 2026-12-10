@@ -24,6 +24,7 @@ sys.path.insert(0, str(HERE))
 import fleetlib as fl  # noqa: E402
 
 FLEET = str(HERE / "fleet")
+PROOF = ["--evidence", "a.py:1", "--checked", "read a.py:1, it drops X"]
 
 STUB_TMUX = """#!{python}
 import json, os, subprocess, sys
@@ -726,6 +727,9 @@ class ProjectTest(FleetCase):
         self.assertEqual(claude[4:], ["--settings", settings, "--", "go"])
         step = self.project()["steps"][0]
         self.assertEqual((step["state"], step["session"]), ("busy", done.stdout.strip()))
+        self.assertEqual(step["name"], start[start.index("-s") + 1])
+        self.assertEqual(self.fleet(*argv, "--name", "yarrow").returncode, 0)
+        self.assertEqual(self.project()["steps"][0]["name"], "yarrow")
 
     def test_phase_owner_and_step_kind_session(self) -> None:
         self.ok("project", "set", "--id", "proj:a", "--title", "A")
@@ -845,7 +849,7 @@ class ProjectTest(FleetCase):
         with mock.patch.object(fl, "now", return_value=at), mock.patch.dict(
             os.environ, {"FLEET_HOST": host}
         ), contextlib.redirect_stdout(out):
-            self.assertEqual(cli.main(["ask"] + list(argv)), 0)
+            self.assertEqual(cli.main(["ask"] + list(argv) + PROOF), 0)
         return out.getvalue()
 
     def test_only_the_lead_sets_allow_tags_and_wait_is_a_step_kind(self) -> None:
@@ -929,7 +933,18 @@ class ProjectTest(FleetCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         start = [c for c in self.tmux_calls() if c[0] == "new-session"][-1]
         self.assertIn("FLEET_WORKER_SETTINGS=" + worker, start)
-        ask = ["ask", "--project", "proj:a", "--step", "q", "--question", "Q?", "--rec", "R"]
+        ask = [
+            "ask",
+            "--project",
+            "proj:a",
+            "--step",
+            "q",
+            "--question",
+            "Q?",
+            "--rec",
+            "R",
+            *PROOF,
+        ]
         for role in ("worker", "plead"):
             got = self.fleet(*ask, env={"FLEET_ROLE": role})
             self.assertNotEqual(got.returncode, 0, role)
@@ -970,6 +985,39 @@ class ProjectTest(FleetCase):
                 self.assertNotEqual(got.returncode, 0, got.stderr)
         self.assertEqual([c for c in self.tmux_calls() if c[0] in ("send-keys", "new-session")], [])
 
+    def test_a_busy_step_needs_a_crew_session_not_the_lead(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        fl.append(fl.outbox_path(), {"id": "lead-sid", "role": "lead"})
+        fl.append(fl.outbox_path(), {"id": "w-sid", "role": "worker", "project": "proj:a"})
+        step = ["project", "step", "--project", "proj:a", "--id", "s1", "--title", "Watch"]
+        lead = {"FLEET_ROLE": "lead"}
+        for extra in ([], ["--session", "lead-sid"]):
+            got = self.fleet(*step, "--state", "busy", *extra, env=lead)
+            self.assertNotEqual(got.returncode, 0, extra)
+            self.assertIn("needs a crew session", got.stderr)
+        self.assertEqual(self.fleet(*step, "--state", "todo", env=lead).returncode, 0)
+        got = self.fleet(*step, "--state", "busy", "--session", "w-sid", env=lead)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(self.fleet(*step, "--state", "busy").returncode, 0)
+        wait = ["project", "step", "--project", "proj:a", "--id", "w1", "--title", "Wait: x"]
+        got = self.fleet(*wait, "--kind", "wait", "--state", "busy", "--waiting-on", "x", env=lead)
+        self.assertEqual(got.returncode, 0, got.stderr)
+
+    def test_the_ask_line_shows_two_short_evidence_entries(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        ask: Dict[str, Any] = {
+            "project": "p",
+            "step": "q",
+            "question": "Q",
+            "rec": "R",
+            "checked": "c",
+        }
+        ask["evidence"] = ["a.py:{}".format(i) + "x" * 200 for i in range(4)]
+        line = cli.ask_line(ask, full=True)
+        self.assertIn("(+2)", line)
+        self.assertNotIn("a.py:2", line)
+        self.assertLess(len(line), 600)
+
     def test_step_rec_answer_and_waiting_on_round_trip(self) -> None:
         self.ok("project", "set", "--id", "proj:a", "--title", "A")
         step = ["project", "step", "--project", "proj:a", "--id", "s1"]
@@ -991,7 +1039,7 @@ class ProjectTest(FleetCase):
         first = ["--project", "proj:a", "--step", "q1", "--question", "Ship it now?", "--rec", "y"]
         self.ask(*first, at="2026-12-01T10:00:00Z")
         lines = fl.projects_path().read_bytes()
-        base = ["ask", "--project", "proj:a", "--step", "q2"]
+        base = ["ask", "--project", "proj:a", "--step", "q2", *PROOF]
         for argv, why in (
             (["--question", "  ", "--rec", "r"], "non-empty --question"),
             (["--question", "q" * 601, "--rec", "r"], "over 600 characters"),
@@ -1018,7 +1066,10 @@ class ProjectTest(FleetCase):
         line = "ASK proj:{1}#q{0}: Q {0}? (rec: R {0}) https://x/{0}"
         shown = [line.format(n, "ab"[n % 2]) for n in range(1, 6)]
         stamps = ["2026-12-01T10:00:0{}Z ".format(n) for n in range(1, 6)]
-        self.assertEqual(out.splitlines(), [a + b for a, b in zip(stamps, shown)] + shown[-1:])
+        how = "answer: reply to this self-DM message, or tick in OmniFocus = rec, or note"
+        how += " 'answer: ...'"
+        last = shown[-1] + " | evidence: a.py:1 | checked: read a.py:1, it drops X | " + how
+        self.assertEqual(out.splitlines(), [a + b for a, b in zip(stamps, shown)] + [last])
         row = next(fl.read(fl.asks_path()))
         keys = ["at", "project", "step", "question", "rec", "link"]
         self.assertEqual(
@@ -1047,7 +1098,7 @@ class ProjectTest(FleetCase):
             at=at,
         )
         again = ["--step", "q2", "--question", "merge  the pr", "--rec", "y"]
-        self.assertEqual(self.fleet("ask", "--project", "proj:a", *again).returncode, 2)
+        self.assertEqual(self.fleet("ask", "--project", "proj:a", *again, *PROOF).returncode, 2)
         self.ask("--project", "proj:c", *again, at=at)
         self.ask("--project", "proj:a", *again, "--replace", "--title", "Again", at=at)
         other = ["--step", "q3", "--question", "Merge the docs PR?", "--rec", "n"]
@@ -1079,9 +1130,61 @@ class ProjectTest(FleetCase):
         need = str(self.project()["steps"][0]["need"])
         self.assertLess(len(need), len(questions[0]))
         again = ["--step", "q9", "--question", questions[0], "--rec", "y"]
-        done = self.fleet("ask", "--project", "proj:a", *again)
+        done = self.fleet("ask", "--project", "proj:a", *again, *PROOF)
         self.assertEqual(done.returncode, 2)
         self.assertIn("step q0 asks this already", done.stderr)
+
+    def test_ask_needs_evidence_and_checked(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        base = ["ask", "--project", "proj:a", "--step", "q1", "--question", "Go?", "--rec", "y"]
+        ok = ["--evidence", "https://x/1", "--checked", "opened it"]
+        for argv, why in (
+            (["--checked", "c"], "--evidence"),
+            (["--evidence", "a.py:1"], "--checked"),
+            (ok[:2] + ["--checked", "  "], "--checked is empty"),
+            (ok[2:] + ["--evidence", "trust me"], "is not a URL, a path:line"),
+            (ok[2:] + ["--evidence", ""], "is not a URL, a path:line"),
+            (ok[2:] + ["--evidence", "a.py:1 " + "e" * 300], "over 300 characters"),
+            (ok[:2] + ["--checked", "c" * 301], "over 300 characters"),
+            (ok[2:] + ["--evidence", "a.py:1"] * 6, "at most 5 --evidence"),
+        ):
+            with self.subTest(why=why):
+                done = self.fleet(*base, *argv)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn(why, done.stderr)
+        self.assertEqual(self.project()["steps"], [])
+        self.assertFalse(fl.asks_path().exists())
+        proof = [
+            "--evidence",
+            "src/x.py:535-542 (repo@abc1234)",
+            "--evidence",
+            "make t -> 3 failed",
+        ]
+        self.ok(*base, *proof, "--checked", "read  x.py:535-542:\n keeps only FINAL")
+        step = self.project()["steps"][0]
+        want = (proof[1::2], "read x.py:535-542: keeps only FINAL")
+        self.assertEqual((step["evidence"], step["checked"]), want)
+        row = next(fl.read(fl.asks_path()))
+        self.assertEqual((row["evidence"], row["checked"]), (want[0], step["checked"]))
+
+        edit = ["project", "step", "--project", "proj:a", "--id", "s1", "--title", "T"]
+        self.ok(*edit, "--evidence", "https://ci/7", "--checked", "re-ran it, green")
+        self.assertEqual(self.fleet(*edit, "--evidence", "nothing").returncode, 2)
+        s1 = self.project()["steps"][1]
+        self.assertEqual((s1["evidence"], s1["checked"]), (["https://ci/7"], "re-ran it, green"))
+
+    def test_fit_cuts_evidence_entries_but_keeps_them(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        cli.main(["project", "set", "--id", "proj:a", "--title", "A"])
+        proof = ["--evidence", "a.py:1 " + "語" * 290] * 5 + ["--checked", "c" * 300]
+        for n in range(4):
+            argv = ["project", "step", "--project", "proj:a", "--id", "s{}".format(n)]
+            cli.main(argv + ["--title", "T"] + proof)
+        line = fl.projects_path().read_bytes().splitlines()[-1]
+        self.assertLess(len(line) + 1, fl.MAX_LINE)
+        steps = json.loads(line)["steps"]
+        self.assertEqual([len(s["evidence"]) for s in steps], [5] * 4)
+        self.assertLess(len(steps[0]["evidence"][0]), 297)
 
     def test_metrics_count_live_and_archived_lines_once(self) -> None:
         base = fl.fleet_dir()
@@ -1159,7 +1262,7 @@ class ProjectTest(FleetCase):
         self.ok(*link, "https://ok/1?a=1&b=2")
         step = ["project", "step", "--project", "proj:a", "--id", "s1", "--title", "T"]
         self.ok(*step, "--need", 'say "hi" & <b>')
-        ask = ["ask", "--project", "proj:a", "--step", "q1", "--question", "Go?"]
+        ask = ["ask", "--project", "proj:a", "--step", "q1", "--question", "Go?", *PROOF]
         self.ok(*ask, "--rec", "<i>yes</i>", "--link", "JaVaScript:x")
         bound = {"FLEET_PROJECT": "proj:a", "FLEET_STEP": "s1"}
         done = self.fleet("row", "--id", "w1", "--state", "busy", "--need", "on s1", env=bound)
@@ -1188,6 +1291,30 @@ class ProjectTest(FleetCase):
         self.assertIn("on s1", mine)
         self.assertIn("/w/other", other.split("<h2>Last asks</h2>")[0])
         self.assertNotIn("on s1", other)
+
+    def test_page_shows_lead_crew_and_step_proof(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A", "--owner", "plead:ana")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        go = ["dispatch", "--item", "i", "--folder", str(self.root), "--text", "go", "--name"]
+        done = self.fleet(*go, "yarrow", "--project", "proj:a", "--step", "s1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        bound = {"FLEET_PROJECT": "proj:a"}
+        for rid, state in (("w1", "busy"), ("w2", "gone")):
+            row = ["row", "--id", rid, "--state", state, "--link", "tmux:{}:1".format(rid)]
+            self.assertEqual(self.fleet(*row, env=bound).returncode, 0)
+        ask = ["ask", "--project", "proj:a", "--step", "q1", "--question", "Go?", "--rec", "y"]
+        self.ok(*ask, "--evidence", "https://x/1", "--evidence", "a.py:3", "--checked", "read it")
+        out = self.root / "index.html"
+        self.ok("page", "--out", str(out))
+        page = out.read_text(encoding="utf-8")
+        for text in (
+            "<p class=meta>Lead: ana · Crew: 2 (w1, yarrow)</p>",
+            "<td>s1</td><td>yarrow</td>",
+            '<td><a href="https://x/1">https://x/1</a><br>a.py:3</td><td>read it</td>',
+            "<td>w1</td><td>system</td>",
+        ):
+            self.assertIn(text, page)
+        self.assertNotIn(done.stdout.strip(), page)
 
 
 class FakeAdapter:
@@ -1536,7 +1663,7 @@ class OfSyncTest(FleetCase):
                 "2026-12-01",
             ),
         )
-        self.assertEqual(proj.note, "fleet:proj:a\ntwo of three")
+        self.assertEqual(proj.note, "fleet:proj:a\nLead: lead · Crew: 1 (w1)\ntwo of three")
         s1, s2 = self.task("proj:a#s1"), self.task("proj:a#s2")
         self.assertEqual(
             (s1.name, s1.project, s1.tags, s1.flagged, s1.due, s1.note),
@@ -1625,7 +1752,8 @@ class OfSyncTest(FleetCase):
         proj = self.of.find("project", "proj:a")
         assert proj is not None
         self.assertEqual(proj.tags, ["person/alice", "phase/build", "owner/lead"])
-        self.assertEqual(proj.note, "fleet:proj:a\nhalf\ncr https://r/1\npipeline Prod https://p/2")
+        want = "fleet:proj:a\nLead: lead · Crew: 0\nhalf\ncr https://r/1\npipeline Prod https://p/2"
+        self.assertEqual(proj.note, want)
         self.assertEqual(self.task("proj:a#s1").tags, ["kind/feedback", "fleet-todo"])
         self.cli("project", "set", "--id", "proj:a", "--phase", "review", "--owner", "plead:ana")
         proj.note += "\nanswer: ship it"
@@ -1648,6 +1776,24 @@ class OfSyncTest(FleetCase):
         self.step("s1", "--waiting-on", "lead")
         self.sync()
         self.assertEqual(task.note, want.replace("user", "lead") + "\nanswer: merge it")
+
+    def test_ask_note_carries_proof_and_rows_use_crew_names(self) -> None:
+        self.cli("project", "set", "--id", "proj:a", "--title", "A", "--owner", "plead:ana")
+        self.cli(
+            "ask", "--project", "proj:a", "--step", "q1", "--question", "Go?", "--rec", "y", *PROOF
+        )
+        link = {"state": "busy", "project": "proj:a", "agent": "claude", "link": "tmux:thyme:1"}
+        fl.append(fl.outbox_path(), dict(link, id="w1"))
+        self.assertEqual(self.sync(), [])
+        proj, task = self.of.find("project", "proj:a"), self.task("proj:a#q1")
+        assert proj is not None
+        self.assertEqual(proj.note, "fleet:proj:a\nLead: ana · Crew: 1 (thyme)")
+        self.assertEqual(self.task("w1").name, "[busy] thyme")
+        want = "fleet:proj:a#q1\nGo?\nrec: y\nevidence: a.py:1\nchecked: read a.py:1, it drops X"
+        self.assertEqual(task.note, want + "\nwaiting on: user")
+        task.note += "\nanswer: plan B"
+        self.assertEqual([(i["kind"], i["text"]) for i in self.sync()], [("answer", "plan B")])
+        self.assertTrue(task.note.endswith("waiting on: user\nanswer: plan B"))
 
     def test_osascript_adapter_batches_and_logs_item_errors(self) -> None:
         replies = [

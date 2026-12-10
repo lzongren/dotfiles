@@ -46,7 +46,7 @@ hostname. Folder: `FLEET_DIR`, default `~/fleet`.
 | `fleet dispatch --item --folder --text` | start `claude` in a new tmux session `cc-<folder>` |
 | `fleet send --row --text` | type text into the row's tmux pane, then Enter |
 | `fleet reap`, `fleet compact` | mark rows of dead pids `gone`; rewrite files over 500 lines |
-| `fleet ask --project --step --question --rec` | put one question to you as an `ask` step |
+| `fleet ask --project --step --question --rec --evidence --checked` | put one question to you as an `ask` step |
 | `fleet metrics`, `fleet page --out` | per-day flow metrics; static HTML worklog |
 
 ## Projects (v2)
@@ -70,7 +70,7 @@ fleet projects --status active
 
 `project set` needs `--title` to create; on later calls each flag given replaces that field,
 `--tag` replaces the tags and `--item` adds an item. `project step` needs `--title` for a new step
-(at most 20). `dispatch --step` marks the step `busy`.
+(at most 20). `dispatch --step` marks the step `busy` and records its tmux session name.
 
 `FLEET_WORKER_SETTINGS=<path>` adds `--settings <path>` to each worker. A project line stays
 under 4000 bytes: the CLI cuts the note (max 1500 chars) and step needs to fit. Folder and tag
@@ -115,7 +115,9 @@ above your `answer:` section.
 fleet project step --project proj:docs --id s2 --rec "take plan B" --waiting-on user
 fleet project step --project proj:docs --id s2 --state done --answer "B" --waiting-on lead
 fleet ask --project proj:docs --step q1 --question "Merge now or after the bake?" \
-  --rec "after the bake" --link https://example.com/pr/7
+  --rec "after the bake" --link https://example.com/pr/7 \
+  --evidence "src/app.py:535-542 (app@1a2b3c4)" --evidence "make test -> 2 failed" \
+  --checked "read app.py:535-542: only the final reply is kept"
 ```
 
 Steps carry `rec` (the lead's recommendation), `answer` (the human's answer) and `waiting_on`
@@ -124,10 +126,15 @@ note, above your `answer:` section.
 
 `fleet ask` is the one way a lead asks you something. It writes the step (kind and state `ask`,
 waiting on `user`), appends one line to `asks/<host>.jsonl`, prints the last 5 asks of all hosts
-and then the line to post: `ASK <project>#<step>: <question> (rec: <rec>) <link>`. It posts
-nothing. It exits 2 with one line on stderr when the question is empty or over 600 characters,
-the rec is empty, or an open ask step in the project has the same question (case, spaces and
-punctuation ignored); `--replace` asks it again.
+and then the line to post: `ASK <project>#<step>: <question> (rec: <rec>) <link> | evidence:
+<e1>; <e2> | checked: <checked> | answer: reply in the thread, or tick in OmniFocus = rec, or note
+'answer: ...'`. A tick on an ask step means "take the rec". It posts nothing. It exits 2 with one
+line on stderr when the question is empty or over 600 characters, the rec is empty, `--evidence`
+(1 to 5, each a URL, a `path:line` or `cmd -> result`, <= 300 chars) or `--checked` (what the lead
+opened or re-ran and what it showed, <= 300 chars) is missing or bad, or an open ask step in the
+project has the same question (case, spaces and punctuation ignored); `--replace` asks it again.
+`fleet project step` takes the same two flags, optional. Both are stored on the step and shown
+on the page and in the OmniFocus step note (`evidence: ...`, `checked: ...`).
 
 ## Metrics
 
@@ -149,8 +156,10 @@ fleet page --out ~/fleet-page/index.html
 ```
 
 Writes one static HTML file (inline CSS, no scripts, no external assets) by temp file and
-rename: projects by folder with their links, steps and the rows bound to them, an "Other
-sessions" section for rows with no project, and the last 20 asks. Every value is HTML-escaped;
+rename: projects by folder with a `Lead: <owner> · Crew: <n> (<names>)` line (the same line
+heads the OmniFocus project note; crew are the project's rows not `gone` and its `busy` steps,
+named by tmux session or `dispatch --name`), their links, steps and the rows bound to them, an
+"Other sessions" section for rows with no project, and the last 20 asks. Every value is HTML-escaped;
 only `http(s)` URLs become links. It does not serve the file.
 
 ## Files
