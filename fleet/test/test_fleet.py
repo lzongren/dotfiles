@@ -871,6 +871,46 @@ class ProjectTest(FleetCase):
         (made,) = json.loads(self.fleet("projects", "--json").stdout)[0]["steps"]
         self.assertEqual((made["tags"], made["kind"]), (["allow/self-dm"], "wait"))
 
+    def test_a_project_lead_only_adds_its_grant_tag_and_only_the_lead_drops_one(self) -> None:
+        for pid in ("proj:a", "proj:b"):
+            self.ok("project", "set", "--id", pid, "--title", pid)
+        fam = {"FLEET_ROLE": "plead", "FLEET_PROJECT": "proj:a"}
+
+        def step(pid: str, *tags: str) -> List[str]:
+            flags = [word for tag in tags for word in ("--tag", tag)]
+            return ["project", "step", "--project", pid, "--id", "s1", "--title", "S", *flags]
+
+        refused = [
+            (step("proj:b", "allow/aws-admin"), fam),
+            (step("proj:a", "allow/self-dm"), fam),
+            (["project", "set", "--id", "proj:a", "--tag", "allow/aws-admin"], fam),
+            (
+                step("proj:a", "allow/aws-admin"),
+                {"FLEET_ROLE": "worker", "FLEET_PROJECT": "proj:a"},
+            ),
+            (step("proj:a", "allow/aws-admin"), {"FLEET_ROLE": ""}),
+        ]
+        for argv, env in refused:
+            got = self.fleet(*argv, env=env)
+            self.assertNotEqual(got.returncode, 0, (argv, env))
+            self.assertIn("only the lead", got.stderr)
+        self.assertEqual(self.fleet(*step("proj:a", "allow/aws-admin", "x"), env=fam).returncode, 0)
+        lead = {"FLEET_ROLE": "lead"}
+        self.assertEqual(self.fleet(*step("proj:a", "allow/self-dm"), env=lead).returncode, 0)
+        self.assertEqual(self.fleet(*step("proj:a", "y"), env=fam).returncode, 0)
+        self.assertEqual(
+            self.fleet(*step("proj:a", "z"), env={"FLEET_ROLE": "worker"}).returncode, 0
+        )
+
+        def tags() -> List[str]:
+            projects = json.loads(self.fleet("projects", "--json").stdout)
+            (made,) = next(p for p in projects if p["id"] == "proj:a")["steps"]
+            return list(made["tags"])
+
+        self.assertEqual(tags(), ["z", "allow/self-dm"])
+        self.assertEqual(self.fleet(*step("proj:a", "z"), env=lead).returncode, 0)
+        self.assertEqual(tags(), ["z"])
+
     def pane(self, **env: str) -> int:
         proc = subprocess.Popen(["sleep", "60"], env=dict(os.environ, **env))
         self.addCleanup(proc.wait)

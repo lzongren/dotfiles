@@ -25,6 +25,7 @@ ASK_NOTICES = {"", "permission_prompt"}
 MARKS = ("DONE:", "ASK:", "NEXT:")
 NOTE_MAX = 1500
 MAX_STEPS = 20
+PLEAD_TAGS = ("allow/aws-admin",)
 STEP_STATES = ["todo", "busy", "ask", "done", "dropped"]
 STEP_KINDS = ["work", "review-fix", "deploy", "monitor", "feedback", "ask", "wait"]
 PHASES = ["build", "review", "merged", "deploying", "monitoring", "done"]
@@ -347,11 +348,22 @@ def role_may(cmd: str, roles: Tuple[str, ...]) -> str:
     return role
 
 
-def checked_tags(tags: List[str]) -> List[str]:
-    # The guard reads allow/* tags as grants, so only the lead may write them.
-    if any(t.startswith("allow/") for t in tags) and agent_env().get("FLEET_ROLE") != "lead":
-        sys.exit("fleet: only the lead (FLEET_ROLE=lead) sets allow/ tags")
-    return [t for t in tags if t]
+def checked_tags(old: List[str], tags: List[str], project: Optional[str] = None) -> List[str]:
+    """Tags that replace `old` on a project (project None) or on a step of `project`."""
+    # The guard reads allow/* tags as grants: the lead sets and drops them, a project lead may add
+    # a PLEAD_TAGS grant to a step of its own project, and nobody else changes them.
+    env = agent_env()
+    tags = [t for t in tags if t]
+    if env.get("FLEET_ROLE") == "lead":
+        return tags
+    grants = [t for t in tags if t.startswith("allow/") and t not in old]
+    plead = env.get("FLEET_ROLE") == "plead" and project == env.get("FLEET_PROJECT")
+    if grants and not (plead and all(t in PLEAD_TAGS for t in grants)):
+        sys.exit(
+            "fleet: only the lead (FLEET_ROLE=lead) sets allow/ tags; a project lead may add"
+            " {} to a step of its own project".format(" ".join(PLEAD_TAGS))
+        )
+    return tags + [t for t in old if t.startswith("allow/") and t not in tags]
 
 
 def cmd_project_set(args: argparse.Namespace) -> int:
@@ -379,7 +391,7 @@ def cmd_project_set(args: argparse.Namespace) -> int:
             if getattr(args, key) is not None:
                 rec[key] = getattr(args, key)
         if args.tag is not None:
-            rec["tags"] = checked_tags(args.tag)
+            rec["tags"] = checked_tags(rec.get("tags") or [], args.tag)
         items: List[str] = list(rec.get("items") or [])
         for item in args.item:
             if item not in items:
@@ -395,12 +407,16 @@ def cmd_project_set(args: argparse.Namespace) -> int:
     return 0
 
 
-def step_change(pid: str, sid: str, fields: Dict[str, Any]) -> Callable[[Optional[fl.Row]], fl.Row]:
+def step_change(
+    pid: str, sid: str, fields: Dict[str, Any], tags: Optional[List[str]] = None
+) -> Callable[[Optional[fl.Row]], fl.Row]:
     def change(old: Optional[fl.Row]) -> fl.Row:
         if old is None:
             sys.exit("fleet: no project {} on this host".format(pid))
         steps: List[fl.Row] = old.setdefault("steps", [])
         step = next((s for s in steps if s.get("id") == sid), None)
+        if tags is not None:
+            fields["tags"] = checked_tags((step or {}).get("tags") or [], tags, pid)
         if step is None:
             if not fields.get("title"):
                 sys.exit("fleet: new step {} needs --title".format(sid))
@@ -436,12 +452,11 @@ def crew_busy(project: str, step_id: str, session: Optional[str], kind: Optional
 def cmd_project_step(args: argparse.Namespace) -> int:
     fields = {k: getattr(args, k) for k in STEP_FIELDS}
     fields = {k: v for k, v in fields.items() if v is not None}
-    if args.tag is not None:
-        fields["tags"] = checked_tags(args.tag)
     fields.update(proof(args.evidence, args.checked))
     if fields.get("state") == "busy" and agent_env().get("FLEET_ROLE"):
         crew_busy(args.project, args.id, fields.get("session"), fields.get("kind"))
-    fl.update(fl.projects_path(), args.project, step_change(args.project, args.id, fields))
+    change = step_change(args.project, args.id, fields, args.tag)
+    fl.update(fl.projects_path(), args.project, change)
     return 0
 
 
