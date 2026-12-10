@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Set, Tuple
+from xml.etree import ElementTree
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
@@ -45,6 +46,12 @@ HOW_TO_ANSWER = (
 ASKS_SHOWN = 5
 PAGE_ASKS = 20
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
+SVG = "{http://www.w3.org/2000/svg}"
+ICON_TAGS = {SVG + t for t in ("svg", "g", "path", "circle", "ellipse", "line", "polyline")}
+ICON_TAGS |= {SVG + t for t in ("polygon", "rect", "title", "desc")}
+# "<!" and "<?" too: a DOCTYPE entity, comment or CDATA parses one way here, another in HTML.
+ICON_UNSAFE = re.compile(r"<script|<image|<!|<\?|href|url\(|\bon\w*\s*=", re.IGNORECASE)
+ICON_MAX = 8192
 
 
 def tmux() -> str:
@@ -833,6 +840,33 @@ def link_html(url: Any) -> str:
     return esc(text)
 
 
+def icon_svg(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8")
+        if len(text) > ICON_MAX or ICON_UNSAFE.search(text):
+            return ""
+        root = ElementTree.fromstring(text)
+    except (OSError, ValueError, ElementTree.ParseError):
+        return ""
+    if root.tag != SVG + "svg" or any(el.tag not in ICON_TAGS for el in root.iter()):
+        return ""
+    return text.strip()
+
+
+def icon_html(name: str) -> str:
+    folder = Path(os.environ.get("FLEET_ICONS") or Path.home() / ".config" / "fleet" / "icons")
+    for stem in (name, name.rsplit("-", 1)[-1]):
+        path = folder / (stem + ".svg")
+        if re.fullmatch(r"[\w-]+", stem, re.ASCII) and path.is_file():
+            svg = icon_svg(path)
+            return "<span class=ic aria-hidden=true>{}</span>".format(svg) if svg else ""
+    return ""
+
+
+def named(name: str) -> str:
+    return icon_html(name) + esc(name)
+
+
 def table_html(head: List[str], rows: List[List[str]]) -> str:
     if not rows:
         return "<p class=none>none</p>"
@@ -847,6 +881,7 @@ PAGE_CSS = (
     "td,th{border:1px solid #ccc;padding:2px 6px;text-align:left;vertical-align:top}"
     "th{background:#f3f3f3}section{border-left:3px solid #888;padding-left:1em;margin:1em 0}"
     ".meta{color:#555}.none{color:#888}"
+    ".ic svg{width:1.15em;height:1.15em;vertical-align:-.2em;margin-right:.2em}"
 )
 
 
@@ -854,7 +889,7 @@ def cell(rec: fl.Row, key: str) -> str:
     if key == "evidence":
         return "<br>".join(link_html(e) for e in rec.get("evidence") or [])
     if key == "crew":
-        return esc(rec.get("name") or fl.crew_name(rec))
+        return named(str(rec.get("name") or fl.crew_name(rec)))
     if key == "at":
         when = stamp(rec.get("at"))
         if when is not None:
@@ -879,7 +914,7 @@ def page_html(projects: List[fl.Row], rows: List[fl.Row], asks: List[fl.Row]) ->
         meta.append(" ".join(str(t) for t in proj.get("tags") or []))
         out.append("<section><h3>{}</h3>".format(esc(proj.get("title"))))
         out.append("<p class=meta>{}</p>".format(" · ".join(esc(m) for m in meta if m)))
-        out.append("<p class=meta>{}</p>".format(esc(fl.crew_line(proj, rows))))
+        out.append("<p class=meta>{}</p>".format(fl.crew_line(proj, rows, named)))
         links = proj.get("links") or []
         cells = [[esc(x.get("kind")), esc(x.get("state")), link_html(x.get("url"))] for x in links]
         out.append(table_html(["kind", "state", "link"], cells))

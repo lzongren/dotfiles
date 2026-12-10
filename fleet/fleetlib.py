@@ -188,9 +188,13 @@ def crew(project: Row, rows: Iterable[Row]) -> List[str]:
     return sorted(names.values())
 
 
-def crew_line(project: Row, rows: Iterable[Row]) -> str:
+def crew_line(
+    project: Row, rows: Iterable[Row], mark: Optional[Callable[[str], str]] = None
+) -> str:
     lead = str(project.get("owner") or "lead").split(":", 1)[-1]
     names = crew(project, rows)
+    if mark is not None:
+        lead, names = mark(lead), [mark(n) for n in names]
     listed = " ({})".format(", ".join(names)) if names else ""
     return "Lead: {} · Crew: {}{}".format(lead, len(names), listed)
 

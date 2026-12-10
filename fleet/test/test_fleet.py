@@ -82,6 +82,7 @@ class FleetCase(unittest.TestCase):
             "FLEET_CLAUDE": str(claude),
             "STUB_LOG": str(self.log),
             "STUB_CLAUDE_LOG": str(self.root / "claude.json"),
+            "FLEET_ICONS": str(self.root / "icons"),
         }
         patcher = mock.patch.dict(os.environ, self.env)
         patcher.start()
@@ -1315,6 +1316,62 @@ class ProjectTest(FleetCase):
         ):
             self.assertIn(text, page)
         self.assertNotIn(done.stdout.strip(), page)
+
+    def icon(self, name: str, body: str = '<path d="M8 21h8"/>') -> str:
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{}</svg>'.format(body)
+        folder = self.root / "icons"
+        folder.mkdir(exist_ok=True)
+        (folder / (name + ".svg")).write_text(svg + "\n", encoding="utf-8")
+        return "<span class=ic aria-hidden=true>{}</span>".format(svg)
+
+    def test_page_puts_a_safe_icon_before_the_lead_and_crew_names(self) -> None:
+        ana, fern, owl = self.icon("ana"), self.icon("fern"), self.icon("owl")
+        self.icon("w1", '<path d="M8 21h8" onload="x()"/>')
+        self.ok("project", "set", "--id", "proj:a", "--title", "A", "--owner", "plead:ana")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        go = ["dispatch", "--item", "i", "--folder", str(self.root), "--text", "go", "--name"]
+        done = self.fleet(*go, "fern", "--project", "proj:a", "--step", "s1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        bound = {"FLEET_PROJECT": "proj:a"}
+        for rid, link in (("w1", "tmux:w1:1"), ("w3", "tmux:fam-owl:1")):
+            row = ["row", "--id", rid, "--state", "busy", "--link", link]
+            self.assertEqual(self.fleet(*row, env=bound).returncode, 0)
+        out = self.root / "index.html"
+        self.ok("page", "--out", str(out))
+        page = out.read_text(encoding="utf-8")
+        line = "<p class=meta>Lead: {}ana · Crew: 3 ({}fam-owl, {}fern, w1)</p>"
+        self.assertIn(line.format(ana, owl, fern), page)
+        self.assertIn("<td>s1</td><td>{}fern</td>".format(fern), page)
+        self.assertIn("<td>w1</td>", page)
+        self.assertNotIn("onload", page)
+
+    def test_icon_html_skips_unsafe_files_and_bad_names(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        for i, body in enumerate(
+            (
+                "<script>x()</script>",
+                '<image href="a.png"/>',
+                '<a xlink:href="javascript:x()"><path d="M1 1h1"/></a>',
+                '<path d="M1 1h1" ONCLICK = "x()"/>',
+                "<foreignObject><div>x</div></foreignObject>",
+                "<style>body{display:none}</style>",
+                '<path style="fill:url(https://x/1)" d="M1 1h1"/>',
+                "<!-- x --><path d='M1 1h1'/>",
+                "<path d='M1 1h1'>",
+            )
+        ):
+            self.icon("bad{}".format(i), body)
+            with self.subTest(body=body):
+                self.assertEqual(cli.icon_html("bad{}".format(i)), "")
+        (self.root / "icons" / "plain.svg").write_text("<svg><path d='M1 1h1'/></svg>")
+        self.assertEqual(cli.icon_html("plain"), "")
+        owl = self.icon("owl")
+        self.assertEqual(cli.icon_html("fam-owl"), owl)
+        self.assertEqual(cli.icon_html("fam-bad0"), "")
+        whole = self.icon("fam-owl", '<circle cx="1" cy="1" r="1"/>')
+        self.assertEqual(cli.icon_html("fam-owl"), whole)
+        self.assertEqual(cli.icon_html("../icons/owl"), "")
+        self.assertEqual(cli.icon_html(""), "")
 
 
 class FakeAdapter:

@@ -162,6 +162,11 @@ named by tmux session or `dispatch --name`), their links, steps and the rows bou
 "Other sessions" section for rows with no project, and the last 20 asks. Every value is HTML-escaped;
 only `http(s)` URLs become links. It does not serve the file.
 
+Icons: when `<dir>/<name>.svg` exists (`<dir>` is `FLEET_ICONS`, default `~/.config/fleet/icons`),
+the page inlines it before that lead or crew name; a `fam-owl` name with no file of its own uses
+`owl.svg`. A file is skipped unless it parses as SVG with only shape elements and has no script,
+`href`, image, `url(`, `on*` attribute, comment or DOCTYPE.
+
 ## Files
 
 | file | role |
