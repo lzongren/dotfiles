@@ -1,0 +1,1151 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, NoReturn, Optional, Set, Tuple
+from xml.etree import ElementTree
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+import fleetlib as fl  # noqa: E402
+
+SHELLS = {"sh", "bash", "zsh", "dash"}
+ASK_NOTICES = {"", "permission_prompt"}
+MARKS = ("DONE:", "ASK:", "NEXT:")
+NOTE_MAX = 1500
+MAX_STEPS = 20
+PLEAD_TAGS = ("allow/aws-admin",)
+STEP_STATES = ["todo", "busy", "ask", "done", "dropped"]
+STEP_KINDS = ["work", "review-fix", "deploy", "monitor", "feedback", "ask", "wait"]
+PHASES = ["build", "review", "merged", "deploying", "monitoring", "done"]
+LINK_KINDS = ["cr", "pr", "pipeline", "ticket", "slack"]
+MAX_LINKS = 10
+# tmux refuses a new-session command over about 16 KB.
+TEXT_MAX = 10000
+SET_FIELDS = ("title", "folder", "status", "note", "flagged", "due", "defer", "phase", "owner")
+STEP_FIELDS = ("title", "state", "due", "need", "kind", "session", "rec", "answer", "waiting_on")
+STEP_TEXT = ("need", "rec", "answer", "checked")
+CLOSED = ("done", "dropped")
+ASK_MAX = 600
+PROOF_MAX = 300
+PROOF_COUNT = 5
+PROOF_FORM = re.compile(r"https?://\S|\S:\d|\S\s*->\s*\S")
+HOW_TO_ANSWER = (
+    "answer: reply to this self-DM message, or tick in OmniFocus = rec, or note 'answer: ...'"
+)
+ASKS_SHOWN = 5
+PAGE_ASKS = 20
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
+SVG = "{http://www.w3.org/2000/svg}"
+ICON_TAGS = {SVG + t for t in ("svg", "g", "path", "circle", "ellipse", "line", "polyline")}
+ICON_TAGS |= {SVG + t for t in ("polygon", "rect", "title", "desc")}
+# "<!" and "<?" too: a DOCTYPE entity, comment or CDATA parses one way here, another in HTML.
+ICON_UNSAFE = re.compile(r"<script|<image|<!|<\?|href|url\(|\bon\w*\s*=", re.IGNORECASE)
+ICON_MAX = 8192
+
+
+def tmux() -> str:
+    return os.environ.get("FLEET_TMUX", "tmux")
+
+
+def one_line(text: Any, limit: int = 200) -> str:
+    for line in str(text or "").splitlines():
+        if line.strip():
+            return line.strip()[:limit]
+    return ""
+
+
+def reply_need(text: Any) -> str:
+    lines = [line.strip().strip("*_` ") for line in str(text or "").splitlines()]
+    marked = [line for line in lines if line.startswith(MARKS)]
+    return marked[-1][:200] if marked else one_line(text)
+
+
+def window_cc() -> str:
+    pane = os.environ.get("TMUX_PANE", "")
+    return fl.run([tmux(), "show", "-wv", "-t", pane, "@cc"]) if pane else ""
+
+
+def pane_link() -> str:
+    pane = os.environ.get("TMUX_PANE", "")
+    if not pane:
+        return ""
+    where = fl.run([tmux(), "display", "-p", "-t", pane, "#{session_name}:#{window_index}"])
+    return "tmux:" + where if where else ""
+
+
+def agent_pid() -> int:
+    pid = os.getppid()
+    for _ in range(3):
+        parts = fl.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)]).split(None, 1)
+        if len(parts) < 2 or os.path.basename(parts[1]) not in SHELLS:
+            break
+        pid = int(parts[0])
+    return pid
+
+
+def hook_state(data: Dict[str, Any], cc: Callable[[], str]) -> Optional[str]:
+    event = data.get("hook_event_name") or data.get("type")
+    tool = data.get("tool_name")
+    if event == "SessionStart":
+        # compact fires mid-turn; startup/resume/clear start idle.
+        return "busy" if data.get("source") == "compact" else "done"
+    if event == "agent-turn-complete":
+        return "done"
+    if event == "UserPromptSubmit":
+        return "busy"
+    if event == "PreToolUse" and tool == "AskUserQuestion":
+        return "ask"
+    if event == "PostToolUse" and tool == "AskUserQuestion":
+        return "busy"
+    if event == "Notification" and data.get("notification_type", "") in ASK_NOTICES:
+        return "ask"
+    if event == "PermissionRequest":
+        return "ask"
+    if event == "Stop":
+        seen = cc()
+        if seen == "busy":
+            # tmux-beacon may restamp @cc just after Stop fires.
+            time.sleep(0.15)
+            seen = cc()
+        return "wait" if seen == "wait" else "done"
+    if event == "SessionEnd":
+        return "gone"
+    return None
+
+
+def hook_need(data: Dict[str, Any]) -> str:
+    event = data.get("hook_event_name")
+    tool_input = data.get("tool_input") or {}
+    if event == "UserPromptSubmit":
+        return one_line(data.get("prompt"))
+    if event == "PreToolUse":
+        questions = tool_input.get("questions") or [{}]
+        return one_line(questions[0].get("question"))
+    if event == "Notification":
+        return one_line(data.get("message"))
+    if event == "PermissionRequest":
+        return one_line(
+            "allow {} {}".format(data.get("tool_name", ""), tool_input.get("command", ""))
+        )
+    return reply_need(data.get("last_assistant_message") or data.get("last-assistant-message"))
+
+
+def hook_row(data: Dict[str, Any], agent: str, cc: Callable[[], str]) -> Optional[fl.Row]:
+    state = hook_state(data, cc)
+    sid = data.get("session_id") or data.get("thread-id")
+    if state is None or not sid:
+        return None
+    try:
+        need = hook_need(data)
+    except (AttributeError, IndexError, TypeError):
+        need = ""
+    pid = agent_pid()
+    return {
+        "v": 1,
+        "id": str(sid),
+        "host": fl.host(),
+        "agent": agent,
+        "folder": str(data.get("cwd") or os.getcwd()),
+        "state": state,
+        "need": need,
+        "link": pane_link(),
+        "item": os.environ.get("FLEET_ITEM", ""),
+        "project": os.environ.get("FLEET_PROJECT", ""),
+        "step": os.environ.get("FLEET_STEP", ""),
+        "role": os.environ.get("FLEET_ROLE", ""),
+        "pid": pid,
+        "start": fl.proc_start(pid),
+        "at": fl.now(),
+    }
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    try:
+        if args.payload:
+            data = json.loads(args.payload)
+            agent = args.agent or "codex"
+        else:
+            data = json.loads(sys.stdin.read() or "{}")
+            agent = args.agent or ("codex" if "turn_id" in data else "claude")
+        row = hook_row(data, agent, window_cc)
+        if row is not None:
+            fl.append(fl.outbox_path(), row)
+    except Exception:
+        pass
+    return 0
+
+
+def cmd_row(args: argparse.Namespace) -> int:
+    fl.append(
+        fl.outbox_path(),
+        {
+            "v": 1,
+            "id": args.id,
+            "host": fl.host(),
+            "agent": args.agent,
+            "folder": args.folder or os.getcwd(),
+            "state": args.state,
+            "need": args.need,
+            "link": args.link,
+            "item": args.item if args.item is not None else os.environ.get("FLEET_ITEM", ""),
+            "project": os.environ.get("FLEET_PROJECT", ""),
+            "step": os.environ.get("FLEET_STEP", ""),
+            "role": os.environ.get("FLEET_ROLE", ""),
+            "pid": args.pid,
+            "at": fl.now(),
+        },
+    )
+    return 0
+
+
+def show(rows: List[fl.Row], as_json: bool, keys: List[str]) -> int:
+    if as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+    else:
+        for row in rows:
+            print("\t".join(str(row.get(k, "")) for k in keys))
+    return 0
+
+
+def cmd_rows(args: argparse.Namespace) -> int:
+    rows = list(fl.fold_dir("outbox").values())
+    return show(rows, args.json, ["state", "host", "agent", "folder", "need", "link", "id"])
+
+
+def inbox_items() -> Dict[str, fl.Row]:
+    return fl.fold_dir("inbox", first="mac.jsonl", keep=("text", "folder", "ref"))
+
+
+def cmd_inbox(args: argparse.Namespace) -> int:
+    items = [i for i in inbox_items().values() if not args.state or i.get("state") == args.state]
+    return show(items, args.json, ["state", "kind", "source", "id", "folder", "text"])
+
+
+def cmd_inbox_add(args: argparse.Namespace) -> int:
+    fl.append(
+        fl.inbox_path(),
+        {
+            "v": 1,
+            "id": args.id,
+            "source": args.source,
+            "kind": args.kind,
+            "state": args.state,
+            "text": args.text,
+            "folder": args.folder,
+            "row": args.row,
+            "ref": args.ref,
+            "at": fl.now(),
+        },
+    )
+    return 0
+
+
+def size(row: fl.Row) -> int:
+    return len(json.dumps(row, ensure_ascii=False).encode()) + 1
+
+
+def shrink(rec: fl.Row, cuts: List[Tuple[Any, Any]]) -> fl.Row:
+    """Cut the longest of the (dict, key) or (list, index) texts until rec fits in one line."""
+    while size(rec) >= fl.MAX_LINE:
+        obj, key = max(cuts, key=lambda c: len(c[0][c[1]]))
+        if not obj[key]:
+            sys.exit("fleet: {} does not fit in one line".format(rec["id"]))
+        over = size(rec) - fl.MAX_LINE + 1
+        obj[key] = obj[key][: max(len(obj[key]) // 2, len(obj[key]) - over)]
+    return rec
+
+
+def evidence_cuts(rec: fl.Row) -> List[Tuple[Any, Any]]:
+    found = rec.get("evidence") or []
+    return [(found, n) for n in range(len(found))]
+
+
+def fit(project: fl.Row) -> fl.Row:
+    project["note"] = str(project.get("note", ""))[:NOTE_MAX]
+    cuts: List[Tuple[Any, Any]] = [(project, "note")]
+    for step in project["steps"]:
+        cuts += [(step, key) for key in STEP_TEXT if step.get(key)] + evidence_cuts(step)
+    return shrink(project, cuts)
+
+
+def proof(evidence: Optional[List[str]], checked: Optional[str]) -> fl.Row:
+    out: fl.Row = {}
+    if evidence is not None:
+        found = [flat(e) for e in evidence]
+        if len(found) > PROOF_COUNT:
+            refuse("at most {} --evidence".format(PROOF_COUNT))
+        for text in found:
+            if len(text) > PROOF_MAX:
+                refuse("--evidence is over {} characters".format(PROOF_MAX))
+            if not PROOF_FORM.search(text):
+                refuse("--evidence {!r} is not a URL, a path:line or 'cmd -> result'".format(text))
+        out["evidence"] = found
+    if checked is not None:
+        text = flat(checked)
+        if not text:
+            refuse("--checked is empty: say what you opened or re-ran and what it showed")
+        if len(text) > PROOF_MAX:
+            refuse("--checked is over {} characters".format(PROOF_MAX))
+        out["checked"] = text
+    return out
+
+
+RANK = {"worker": 0, "plead": 1, "lead": 2}
+
+
+def proc_env(pid: int) -> Dict[str, str]:
+    try:
+        raw = Path("/proc/{}/environ".format(pid)).read_bytes().decode(errors="replace")
+    except (OSError, ValueError):
+        return {}
+    return dict(kv.split("=", 1) for kv in raw.split("\0") if "=" in kv)
+
+
+def parent_pid(pid: int) -> int:
+    try:
+        stat = Path("/proc/{}/stat".format(pid)).read_text()
+        return int(stat.rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def agent_env() -> Dict[str, str]:
+    """FLEET_* of the least trusted fleet session above this process, from start-time environs."""
+    # A process cannot change its own /proc environ, so an `unset` or `env -u` in a shade's
+    # shell does not lift the role its claude process started with.
+    if not Path("/proc/self/environ").exists():
+        return {k: v for k, v in os.environ.items() if k.startswith("FLEET_")}
+    found: Dict[str, str] = {}
+    pid, seen = os.getpid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        env = proc_env(pid)
+        role = env.get("FLEET_ROLE")
+        # <= so the outermost session wins a tie: a child's forged FLEET_PROJECT loses.
+        if role and (not found or RANK.get(role, -1) <= RANK.get(found["FLEET_ROLE"], -1)):
+            found = {k: v for k, v in env.items() if k.startswith("FLEET_")}
+        pid = parent_pid(pid)
+    return found
+
+
+def role_may(cmd: str, roles: Tuple[str, ...]) -> str:
+    # No FLEET_ROLE is the user at a shell; any other value not in roles is refused.
+    role = agent_env().get("FLEET_ROLE", "")
+    if role and role not in roles:
+        sys.exit("fleet: {} is not allowed for FLEET_ROLE={}".format(cmd, role))
+    return role
+
+
+def checked_tags(old: List[str], tags: List[str], project: Optional[str] = None) -> List[str]:
+    """Tags that replace `old` on a project (project None) or on a step of `project`."""
+    # The guard reads allow/* tags as grants: the lead sets and drops them, a project lead may add
+    # a PLEAD_TAGS grant to a step of its own project, and nobody else changes them.
+    env = agent_env()
+    tags = [t for t in tags if t]
+    if env.get("FLEET_ROLE") == "lead":
+        return tags
+    grants = [t for t in tags if t.startswith("allow/") and t not in old]
+    plead = env.get("FLEET_ROLE") == "plead" and project == env.get("FLEET_PROJECT")
+    if grants and not (plead and all(t in PLEAD_TAGS for t in grants)):
+        sys.exit(
+            "fleet: only the lead (FLEET_ROLE=lead) sets allow/ tags; a project lead may add"
+            " {} to a step of its own project".format(" ".join(PLEAD_TAGS))
+        )
+    return tags + [t for t in old if t.startswith("allow/") and t not in tags]
+
+
+def cmd_project_set(args: argparse.Namespace) -> int:
+    def change(old: Optional[fl.Row]) -> fl.Row:
+        if old is None and args.title is None:
+            sys.exit("fleet: new project {} needs --title".format(args.id))
+        before = (old or {}).get("status")
+        rec: fl.Row = old or {
+            "v": 1,
+            "id": args.id,
+            "folder": "",
+            "status": "active",
+            "note": "",
+            "tags": [],
+            "flagged": False,
+            "due": "",
+            "defer": "",
+            "items": [],
+            "steps": [],
+            "phase": "build",
+            "links": [],
+            "owner": "lead",
+        }
+        for key in SET_FIELDS:
+            if getattr(args, key) is not None:
+                rec[key] = getattr(args, key)
+        if args.tag is not None:
+            rec["tags"] = checked_tags(rec.get("tags") or [], args.tag)
+        items: List[str] = list(rec.get("items") or [])
+        for item in args.item:
+            if item not in items:
+                items.append(item)
+        rec["items"] = items
+        rec.setdefault("steps", [])
+        rec["at"] = fl.now()
+        if rec["status"] != before:
+            rec["status_at"] = rec["at"]
+        return fit(rec)
+
+    fl.update(fl.projects_path(), args.id, change)
+    return 0
+
+
+def step_change(
+    pid: str, sid: str, fields: Dict[str, Any], tags: Optional[List[str]] = None
+) -> Callable[[Optional[fl.Row]], fl.Row]:
+    def change(old: Optional[fl.Row]) -> fl.Row:
+        if old is None:
+            sys.exit("fleet: no project {} on this host".format(pid))
+        steps: List[fl.Row] = old.setdefault("steps", [])
+        step = next((s for s in steps if s.get("id") == sid), None)
+        if tags is not None:
+            fields["tags"] = checked_tags((step or {}).get("tags") or [], tags, pid)
+        if step is None:
+            if not fields.get("title"):
+                sys.exit("fleet: new step {} needs --title".format(sid))
+            if len(steps) >= MAX_STEPS:
+                sys.exit("fleet: project {} has {} steps already".format(old["id"], MAX_STEPS))
+            step = {"id": sid, "title": "", "state": "todo", "tags": [], "due": "", "need": ""}
+            step.update(kind="work", session="")
+            steps.append(step)
+            step["at"] = old["at"] = fl.now()
+        else:
+            old["at"] = fl.now()
+            if fields.get("state", step.get("state")) != step.get("state"):
+                step["at"] = old["at"]
+        step.update(fields)
+        return fit(old)
+
+    return change
+
+
+def crew_busy(project: str, step_id: str, session: Optional[str], kind: Optional[str]) -> None:
+    """Exit unless a busy step has a crew session that is not the lead's own (wait steps pass)."""
+    proj = fl.fold(fl.read(fl.projects_path())).get(project) or {}
+    steps: List[fl.Row] = proj.get("steps") or []
+    step: fl.Row = next((s for s in steps if s.get("id") == step_id), {})
+    if (kind or step.get("kind")) == "wait":
+        return
+    sid = session or step.get("session")
+    row = fl.fold_dir("outbox").get(str(sid)) if sid else None
+    if not sid or (row or {}).get("role") == "lead":
+        sys.exit("fleet: a busy step needs a crew session: dispatch a worker or a project lead")
+
+
+def cmd_project_step(args: argparse.Namespace) -> int:
+    fields = {k: getattr(args, k) for k in STEP_FIELDS}
+    fields = {k: v for k, v in fields.items() if v is not None}
+    fields.update(proof(args.evidence, args.checked))
+    if fields.get("state") == "busy" and agent_env().get("FLEET_ROLE"):
+        crew_busy(args.project, args.id, fields.get("session"), fields.get("kind"))
+    change = step_change(args.project, args.id, fields, args.tag)
+    fl.update(fl.projects_path(), args.project, change)
+    return 0
+
+
+def cmd_project_link(args: argparse.Namespace) -> int:
+    def change(old: Optional[fl.Row]) -> fl.Row:
+        if old is None:
+            sys.exit("fleet: no project {} on this host".format(args.project))
+        links: List[fl.Row] = old.setdefault("links", [])
+        link = next((x for x in links if x.get("url") == args.url), None)
+        if link is None:
+            if args.kind is None:
+                sys.exit("fleet: new link {} needs --kind".format(args.url))
+            if len(links) >= MAX_LINKS:
+                sys.exit("fleet: project {} has {} links already".format(old["id"], MAX_LINKS))
+            link = {"url": args.url, "kind": args.kind, "state": "", "seen": ""}
+            links.append(link)
+        for key in ("kind", "state", "seen"):
+            if getattr(args, key) is not None:
+                link[key] = getattr(args, key)
+        old["at"] = fl.now()
+        return fit(old)
+
+    fl.update(fl.projects_path(), args.project, change)
+    return 0
+
+
+def cmd_projects(args: argparse.Namespace) -> int:
+    recs = fl.fold_dir("projects").values()
+    keep = [p for p in recs if not args.status or p.get("status") == args.status]
+    return show(keep, args.json, ["status", "id", "title", "folder"])
+
+
+def has_session(name: str) -> bool:
+    argv = [tmux(), "has-session", "-t", "=" + name]
+    return subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
+
+
+def cmd_dispatch(args: argparse.Namespace) -> int:
+    role = role_may("dispatch", ("lead", "plead"))
+    mine = agent_env()
+    settings = args.settings or os.environ.get("FLEET_WORKER_SETTINGS")
+    if role:
+        want = mine.get("FLEET_WORKER_SETTINGS", "")
+        real = [os.path.realpath(os.path.expanduser(x)) for x in (settings or "", want)]
+        if not (settings and want and real[0] == real[1]):
+            sys.exit("fleet: an agent dispatches only with FLEET_WORKER_SETTINGS")
+    if role == "plead" and (args.role != "worker" or args.project != mine.get("FLEET_PROJECT")):
+        sys.exit("fleet: a familiar dispatches only workers in its own project")
+    folder = os.path.abspath(os.path.expanduser(args.folder))
+    if args.step and not args.project:
+        sys.exit("fleet: --step needs --project")
+    if args.project:
+        proj = fl.fold(fl.read(fl.projects_path())).get(args.project)
+        if proj is None:
+            sys.exit("fleet: no project {} on this host".format(args.project))
+        step = next((s for s in proj.get("steps") or [] if s.get("id") == args.step), None)
+        if args.step and step is None:
+            sys.exit("fleet: no step {} in {}".format(args.step, args.project))
+        # Claude keeps sessions per folder: a resume elsewhere finds no conversation.
+        ran = (step or {}).get("folder")
+        if args.resume and ran and ran != folder:
+            sys.exit("fleet: step {} ran in {}; resume there".format(args.step, ran))
+    if args.name and has_session(args.name):
+        sys.exit("fleet: tmux session {} exists".format(args.name))
+    text = args.text
+    if args.text_file is not None:
+        try:
+            text = Path(args.text_file).read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            sys.exit("fleet: cannot read --text-file: {}".format(exc))
+    if len(text.encode()) > TEXT_MAX:
+        sys.exit("fleet: prompt is over {} bytes (tmux limit)".format(TEXT_MAX))
+    os.makedirs(folder, exist_ok=True)
+    name = args.name
+    if not name:
+        base = "cc-" + re.sub(r"[.:]", "_", os.path.basename(folder.rstrip("/")) or "root")
+        name, n = base, 2
+        while has_session(name):
+            name, n = "{}-{}".format(base, n), n + 1
+    sid = args.resume or str(uuid.uuid4())
+    claude = os.environ.get("FLEET_CLAUDE", "claude")
+    argv = [tmux(), "new-session", "-d", "-s", name, "-c", folder, "-e"]
+    argv += ["FLEET_ITEM=" + args.item, "-e", "FLEET_ROLE=" + args.role]
+    if args.project:
+        argv += ["-e", "FLEET_PROJECT=" + args.project]
+    if args.step:
+        argv += ["-e", "FLEET_STEP=" + args.step]
+    if settings:
+        settings = os.path.abspath(os.path.expanduser(settings))
+        argv += ["-e", "FLEET_WORKER_SETTINGS=" + settings]
+    argv += ["--", claude, "--resume" if args.resume else "--session-id", sid, "-n", name]
+    if settings:
+        argv += ["--settings", settings]
+    # "--" so a task text that starts with "-" is the prompt, not a claude flag.
+    argv += ["--", text]
+    subprocess.run(argv, check=True, stdin=subprocess.DEVNULL)
+    item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
+    item.update(state="dispatched", folder=folder, at=fl.now())
+    item.setdefault("text", text)
+    fl.append(fl.inbox_path(), item)
+    if args.step:
+        fields = {"state": "busy", "session": sid, "folder": folder, "name": name}
+        fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
+    print(sid)
+    return 0
+
+
+def link_target(link: str) -> str:
+    for prefix in ("tmux:", "devbox "):
+        if link.startswith(prefix):
+            return "=" + link.split(prefix, 1)[1]
+    return ""
+
+
+def pane_env(target: str) -> Optional[Dict[str, str]]:
+    """Start-time environ of the process in the target pane; None where there is no /proc."""
+    if not Path("/proc/self/environ").exists():
+        return None
+    argv = [tmux(), "display-message", "-p", "-t", target, "#{pane_pid}"]
+    out = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    pid = out.stdout.strip()
+    return proc_env(int(pid)) if out.returncode == 0 and pid.isdigit() else {}
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    role = role_may("send", ("lead", "plead"))
+    row = fl.fold_dir("outbox").get(args.row)
+    target = link_target(str((row or {}).get("link", "")))
+    if not target:
+        print("fleet: row {} has no tmux link".format(args.row), file=sys.stderr)
+        return 1
+    # Rows are written by any session, so check the pane itself, not the row's role or link.
+    pane = pane_env(target) if role else None
+    if pane is not None:
+        mine = pane.get("FLEET_PROJECT") == agent_env().get("FLEET_PROJECT")
+        if role == "plead" and not (pane.get("FLEET_ROLE") == "worker" and mine):
+            sys.exit("fleet: a familiar sends only to workers in its own project")
+        if pane.get("FLEET_ROLE") not in ("worker", "plead"):
+            sys.exit("fleet: {} is not a dispatched worker or familiar".format(target))
+    subprocess.run([tmux(), "send-keys", "-t", target, "-l", args.text], check=True)
+    subprocess.run([tmux(), "send-keys", "-t", target, "Enter"], check=True)
+    return 0
+
+
+def cmd_reap(args: argparse.Namespace) -> int:
+    path = fl.outbox_path()
+    for row in list(fl.fold(fl.read(path)).values()):
+        pid = int(row.get("pid") or 0)
+        if row.get("state") != "gone" and pid > 0 and not fl.alive(pid, str(row.get("start", ""))):
+            row.update(state="gone", at=fl.now())
+            fl.append(path, row)
+    return 0
+
+
+def cmd_compact(args: argparse.Namespace) -> int:
+    fl.compact(fl.outbox_path())
+    fl.compact(fl.inbox_path())
+    fl.compact(fl.projects_path())
+    return 0
+
+
+def flat(text: Any) -> str:
+    return " ".join(str(text or "").split())
+
+
+def refuse(text: str) -> NoReturn:
+    print("fleet: " + text, file=sys.stderr)
+    sys.exit(2)
+
+
+def same_question(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]|_", "", text.casefold()).split())
+
+
+def all_asks() -> List[fl.Row]:
+    asks = [a for p in sorted((fl.fleet_dir() / "asks").glob("*.jsonl")) for a in fl.read(p)]
+    return sorted(asks, key=lambda a: str(a.get("at", "")))
+
+
+def ask_line(ask: fl.Row, full: bool = False) -> str:
+    text = "ASK {}#{}: {} (rec: {}) {}".format(
+        ask.get("project"),
+        ask.get("step"),
+        flat(ask.get("question")),
+        flat(ask.get("rec")),
+        flat(ask.get("link")),
+    ).rstrip()
+    if not full:
+        return text
+    shown = [one_line(e, 120) for e in (ask.get("evidence") or [])[:2]]
+    more = len(ask.get("evidence") or []) - len(shown)
+    parts = [text, "evidence: " + "; ".join(shown) + (" (+{})".format(more) if more else "")]
+    return " | ".join(parts + ["checked: " + flat(ask.get("checked")), HOW_TO_ANSWER])
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
+    role_may("ask", ("lead",))
+    question, rec = flat(args.question), flat(args.rec)
+    if not question:
+        refuse("ask needs a non-empty --question")
+    if len(question) > ASK_MAX:
+        refuse("question is over {} characters".format(ASK_MAX))
+    if not rec:
+        refuse("ask needs a non-empty --rec")
+    shown = proof(args.evidence, args.checked)
+    seen = same_question(question)
+    # fit() may cut a stored need; the asks log keeps the full question.
+    asked = {(a.get("project"), a.get("step")): a.get("question") for a in all_asks()}
+
+    def change(old: Optional[fl.Row]) -> fl.Row:
+        steps: List[fl.Row] = (old or {}).get("steps") or []
+        for step in steps if not args.replace else []:
+            texts = (step.get("need"), asked.get((args.project, step.get("id"))))
+            if step.get("state") == "ask" and seen in {same_question(str(t or "")) for t in texts}:
+                refuse("step {} asks this already; --replace to ask again".format(step.get("id")))
+        fields: fl.Row = {"kind": "ask", "state": "ask", "waiting_on": "user"}
+        fields.update(need=question, rec=rec)
+        # A copy: fit() may cut the step's entries, the asks log keeps them whole.
+        fields.update(evidence=list(shown["evidence"]), checked=shown["checked"])
+        if args.title or not any(s.get("id") == args.step for s in steps):
+            fields["title"] = args.title or one_line(question, 80)
+        return step_change(args.project, args.step, fields)(old)
+
+    fl.update(fl.projects_path(), args.project, change)
+    at = fl.now()
+    ask = {"v": 1, "id": "{}#{}@{}".format(args.project, args.step, at), "at": at}
+    ask.update(project=args.project, step=args.step, question=question, rec=rec, link=args.link)
+    ask.update(shown)
+    fl.append(
+        fl.asks_path(),
+        shrink(ask, [(ask, k) for k in ("rec", "question", "checked")] + evidence_cuts(ask)),
+    )
+    for old in all_asks()[-ASKS_SHOWN:]:
+        print("{} {}".format(old.get("at", ""), ask_line(old)))
+    print(ask_line(ask, full=True))
+    return 0
+
+
+def stamp(text: Any) -> Optional[datetime]:
+    try:
+        return datetime.strptime(str(text), STAMP)
+    except ValueError:
+        return None
+
+
+def minutes(start: Any, end: Any) -> Optional[float]:
+    a, b = stamp(start), stamp(end)
+    return (b - a).total_seconds() / 60 if a and b else None
+
+
+def history(name: str) -> List[fl.Row]:
+    # Each archive copy and the compacted file repeat lines: count each distinct line once.
+    base = fl.fleet_dir()
+    paths = sorted((base / "archive" / name).glob("*.jsonl.*"))
+    paths += sorted((base / name).glob("*.jsonl"))
+    seen: Set[str] = set()
+    out: List[fl.Row] = []
+    for path in paths:
+        for row in fl.read(path):
+            key = json.dumps(row, sort_keys=True)
+            if key not in seen:
+                seen.add(key)
+                out.append(row)
+    return sorted(out, key=lambda r: str(r.get("at", "")))
+
+
+def median(values: List[float]) -> Optional[float]:
+    return round(statistics.median(values), 1) if values else None
+
+
+COUNTS = ["asks_opened", "asks_answered", "steps_done", "redispatched", "first_pass"]
+COUNTS += ["gone_unmarked"]
+
+
+def metrics(since: Optional[str]) -> List[fl.Row]:
+    counts: Dict[str, Dict[str, int]] = {}
+    samples: Dict[str, Dict[str, List[float]]] = {}
+
+    def day_of(at: Any) -> str:
+        when = str(at)[:10] if stamp(at) else ""
+        if when and not (since and when < since):
+            counts.setdefault(when, dict.fromkeys(COUNTS, 0))
+            samples.setdefault(when, {"ask": [], "lead": []})
+            return when
+        return ""
+
+    def count(at: Any, key: str) -> None:
+        when = day_of(at)
+        if when:
+            counts[when][key] += 1
+
+    def sample(at: Any, key: str, value: Optional[float]) -> None:
+        when = day_of(at)
+        if when and value is not None:
+            samples[when][key].append(value)
+
+    for ask in history("asks"):
+        count(ask.get("at"), "asks_opened")
+    items: Dict[str, str] = {}
+    for item in history("inbox"):
+        items.setdefault(item["id"], str(item.get("at", "")))
+    snaps = history("projects")
+    last: Dict[Tuple[str, str], fl.Row] = {}
+    redone: Set[Tuple[str, str]] = set()
+    finished: Set[Tuple[str, str]] = set()
+    asked: Dict[Tuple[str, str], str] = {}
+    status: Dict[str, str] = {}
+    for proj in snaps:
+        for step in proj.get("steps") or []:
+            key = (proj["id"], str(step.get("id")))
+            prev, state, session = last.get(key, {}), step.get("state"), step.get("session")
+            last[key] = step
+            if prev.get("session") and session and session != prev.get("session"):
+                redone.add(key)
+                count(proj.get("at"), "redispatched")
+            if state == "ask" and prev.get("state") != "ask":
+                asked[key] = str(step.get("at", ""))
+            if state != "done" or prev.get("state") == "done":
+                continue
+            at = step.get("at")
+            count(at, "steps_done")
+            if key not in redone and key not in finished:
+                count(at, "first_pass")
+            finished.add(key)
+            took = minutes(asked.pop(key, ""), at)
+            if step.get("kind") == "ask" and took is not None:
+                count(at, "asks_answered")
+                sample(at, "ask", took)
+        was, status[proj["id"]] = status.get(proj["id"]), str(proj.get("status"))
+        starts = [items[i] for i in proj.get("items") or [] if i in items]
+        if proj.get("status") == "done" and was != "done" and starts:
+            end = proj.get("status_at") or proj.get("at")
+            sample(end, "lead", minutes(min(starts), end))
+    rows: Dict[str, fl.Row] = {}
+    for row in history("outbox"):
+        prev = rows.get(row["id"], {})
+        need = str(row.get("need") or prev.get("need") or "")
+        rows[row["id"]] = dict(row, need=need)
+        if row.get("state") == "gone" and prev.get("state") != "gone":
+            if not need.startswith(MARKS):
+                count(row.get("at"), "gone_unmarked")
+    out: List[fl.Row] = []
+    for when, got in sorted(counts.items()):
+        latest = {p["id"]: p for p in snaps if str(p.get("at", "")) <= when + "T23:59:59Z"}
+        waiting: Dict[str, int] = {}
+        for proj in latest.values():
+            for step in proj.get("steps") or []:
+                if step.get("state") not in CLOSED:
+                    who = str(step.get("waiting_on") or "-")
+                    waiting[who] = waiting.get(who, 0) + 1
+        done = got["steps_done"]
+        out.append(
+            {
+                "day": when,
+                "asks_opened": got["asks_opened"],
+                "asks_answered": got["asks_answered"],
+                "ask_answer_minutes_median": median(samples[when]["ask"]),
+                "steps_done": done,
+                "steps_redispatched": got["redispatched"],
+                "first_pass_rate": round(got["first_pass"] / done, 2) if done else None,
+                "lead_time_minutes_median": median(samples[when]["lead"]),
+                "open_steps_by_waiting_on": dict(sorted(waiting.items())),
+                "gone_unmarked": got["gone_unmarked"],
+            }
+        )
+    return out
+
+
+def cmd_metrics(args: argparse.Namespace) -> int:
+    out = metrics(args.since)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 0
+    head = ["day", "asked", "answered", "ask_min", "done", "redisp", "first", "lead_min"]
+    head += ["open_by_waiting", "gone_unmarked"]
+    table = [head]
+    for rec in out:
+        cells = [v for k, v in rec.items() if k != "open_steps_by_waiting_on"]
+        waits = rec["open_steps_by_waiting_on"].items()
+        cells.insert(-1, " ".join("{}:{}".format(k, v) for k, v in waits) or "-")
+        table.append(["-" if v is None else str(v) for v in cells])
+    widths = [max(len(r[n]) for r in table) for n in range(len(head))]
+    for cells in table:
+        print("  ".join(c.ljust(w) for c, w in zip(cells, widths)).rstrip())
+    return 0
+
+
+def esc(value: Any) -> str:
+    return html.escape(str("" if value is None else value), quote=True)
+
+
+def link_html(url: Any) -> str:
+    text = str(url or "")
+    if re.match(r"https?://", text, re.I):
+        return '<a href="{0}">{0}</a>'.format(esc(text))
+    return esc(text)
+
+
+def icon_svg(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8")
+        if len(text) > ICON_MAX or ICON_UNSAFE.search(text):
+            return ""
+        root = ElementTree.fromstring(text)
+    except (OSError, ValueError, ElementTree.ParseError):
+        return ""
+    if root.tag != SVG + "svg" or any(el.tag not in ICON_TAGS for el in root.iter()):
+        return ""
+    return text.strip()
+
+
+def icon_html(name: str) -> str:
+    folder = Path(os.environ.get("FLEET_ICONS") or Path.home() / ".config" / "fleet" / "icons")
+    for stem in (name, name.rsplit("-", 1)[-1]):
+        path = folder / (stem + ".svg")
+        if re.fullmatch(r"[\w-]+", stem, re.ASCII) and path.is_file():
+            svg = icon_svg(path)
+            return "<span class=ic aria-hidden=true>{}</span>".format(svg) if svg else ""
+    return ""
+
+
+def named(name: str) -> str:
+    return icon_html(name) + esc(name)
+
+
+def table_html(head: List[str], rows: List[List[str]]) -> str:
+    if not rows:
+        return "<p class=none>none</p>"
+    top = "".join("<th>{}</th>".format(esc(h)) for h in head)
+    body = "".join("<tr>{}</tr>".format("".join("<td>{}</td>".format(c) for c in r)) for r in rows)
+    return "<table><tr>{}</tr>{}</table>".format(top, body)
+
+
+PAGE_CSS = (
+    "body{font:14px/1.4 system-ui,sans-serif;margin:2em;color:#222}"
+    "table{border-collapse:collapse;margin:.5em 0 1em}"
+    "td,th{border:1px solid #ccc;padding:2px 6px;text-align:left;vertical-align:top}"
+    "th{background:#f3f3f3}section{border-left:3px solid #888;padding-left:1em;margin:1em 0}"
+    ".meta{color:#555}.none{color:#888}"
+    ".ic svg{width:1.15em;height:1.15em;vertical-align:-.2em;margin-right:.2em}"
+)
+
+
+def cell(rec: fl.Row, key: str) -> str:
+    if key == "evidence":
+        return "<br>".join(link_html(e) for e in rec.get("evidence") or [])
+    if key == "crew":
+        return named(str(rec.get("name") or fl.crew_name(rec)))
+    if key == "at":
+        when = stamp(rec.get("at"))
+        if when is not None:
+            hours = (datetime.utcnow() - when).total_seconds() / 3600
+            return esc(
+                "{} ({:.0f} h ago)".format(rec.get("at"), hours) if hours >= 1 else rec["at"]
+            )
+    return esc(rec.get(key))
+
+
+def page_html(projects: List[fl.Row], rows: List[fl.Row], asks: List[fl.Row]) -> str:
+    known = {str(p.get("id")) for p in projects}
+    out = ["<!doctype html><html><head><meta charset=utf-8><title>fleet worklog</title>"]
+    out.append("<style>{}</style></head><body><h1>fleet worklog</h1>".format(PAGE_CSS))
+    out.append("<p class=meta>generated {} (UTC)</p>".format(esc(fl.now())))
+    folder: Optional[str] = None
+    for proj in sorted(projects, key=lambda p: (str(p.get("folder") or ""), str(p.get("title")))):
+        if str(proj.get("folder") or "") != folder:
+            folder = str(proj.get("folder") or "")
+            out.append("<h2>{}</h2>".format(esc(folder or "(top level)")))
+        meta = [proj.get(k) for k in ("id", "status", "phase")]
+        meta.append(" ".join(str(t) for t in proj.get("tags") or []))
+        out.append("<section><h3>{}</h3>".format(esc(proj.get("title"))))
+        out.append("<p class=meta>{}</p>".format(" · ".join(esc(m) for m in meta if m)))
+        out.append("<p class=meta>{}</p>".format(fl.crew_line(proj, rows, named)))
+        links = proj.get("links") or []
+        cells = [[esc(x.get("kind")), esc(x.get("state")), link_html(x.get("url"))] for x in links]
+        out.append(table_html(["kind", "state", "link"], cells))
+        keys = ["id", "crew", "kind", "state", "waiting_on", "need", "rec", "evidence", "checked"]
+        keys += ["answer", "at"]
+        steps = [[cell(s, k) for k in keys] for s in proj.get("steps") or []]
+        out.append(table_html(keys, steps))
+        keys = ["step", "crew", "agent", "role", "state", "need", "at"]
+        mine = [r for r in rows if r.get("project") == proj.get("id")]
+        out.append(
+            "<h4>worklog</h4>" + table_html(keys, [[cell(r, k) for k in keys] for r in mine])
+        )
+        out.append("</section>")
+    keys = ["crew", "agent", "role", "state", "folder", "need", "at"]
+    other = [[cell(r, k) for k in keys] for r in rows if r.get("project") not in known]
+    out.append("<h2>Other sessions</h2>" + table_html(keys, other))
+    cells = [
+        [esc(a.get("at")), esc("{}#{}".format(a.get("project"), a.get("step")))]
+        + [esc(a.get("question")), esc(a.get("rec")), link_html(a.get("link"))]
+        for a in asks
+    ]
+    out.append("<h2>Last asks</h2>" + table_html(["at", "step", "question", "rec", "link"], cells))
+    return "".join(out) + "</body></html>\n"
+
+
+def cmd_page(args: argparse.Namespace) -> int:
+    rows = sorted(fl.fold_dir("outbox").values(), key=lambda r: str(r.get("at", "")))
+    text = page_html(list(fl.fold_dir("projects").values()), rows, all_asks()[-PAGE_ASKS:])
+    out = Path(args.out)
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(str(tmp), str(out))
+    return 0
+
+
+def day(text: str) -> str:
+    return time.strftime("%Y-%m-%d", time.strptime(text, "%Y-%m-%d")) if text else ""
+
+
+def project_id(text: str) -> str:
+    if not re.match(r"^proj:[^#\s]+$", text):
+        raise ValueError(text)
+    return text
+
+
+def step_id(text: str) -> str:
+    if not re.match(r"^[^#\s]+$", text):
+        raise ValueError(text)
+    return text
+
+
+def owner(text: str) -> str:
+    if not re.match(r"^(lead|plead:[^\s:/]+)$", text):
+        raise ValueError(text)
+    return text
+
+
+def waiter(text: str) -> str:
+    if not re.match(r"^\S+$", text):
+        raise ValueError(text)
+    return text
+
+
+def tmux_name(text: str) -> str:
+    if not re.match(r"^[^.:\s]+$", text):
+        raise ValueError(text)
+    return text
+
+
+def proof_args(p: argparse.ArgumentParser, required: bool) -> None:
+    what = "a URL, a path:line or 'cmd -> result', <= {} chars; repeat for more"
+    p.add_argument("--evidence", action="append", required=required, help=what.format(PROOF_MAX))
+    p.add_argument("--checked", required=required, help="what the lead opened or re-ran herself")
+
+
+def project_parser(sub: Any) -> None:
+    what = sub.add_parser("project", help="create or change a project record").add_subparsers(
+        dest="what"
+    )
+    what.required = True
+
+    p = what.add_parser("set", help="merge fields into a project")
+    p.add_argument("--id", required=True, type=project_id)
+    p.add_argument("--title")
+    p.add_argument("--folder")
+    p.add_argument("--status", choices=["active", "hold", "done", "dropped"])
+    p.add_argument("--note")
+    p.add_argument("--tag", action="append")
+    p.add_argument("--flagged", dest="flagged", action="store_true")
+    p.add_argument("--no-flagged", dest="flagged", action="store_false")
+    p.add_argument("--due", type=day)
+    p.add_argument("--defer", type=day)
+    p.add_argument("--item", action="append", default=[])
+    p.add_argument("--phase", choices=PHASES)
+    p.add_argument("--owner", type=owner)
+    p.set_defaults(fn=cmd_project_set, flagged=None)
+
+    p = what.add_parser("step", help="add or change a project step")
+    p.add_argument("--project", required=True, type=project_id)
+    p.add_argument("--id", required=True, type=step_id)
+    p.add_argument("--title")
+    p.add_argument("--state", choices=STEP_STATES)
+    p.add_argument("--tag", action="append")
+    p.add_argument("--due", type=day)
+    p.add_argument("--need")
+    p.add_argument("--kind", choices=STEP_KINDS)
+    p.add_argument("--session")
+    p.add_argument("--rec", help="the lead's recommendation")
+    p.add_argument("--answer", help="the human's answer")
+    p.add_argument("--waiting-on", type=waiter, help="lead, user or a name: who moves next")
+    proof_args(p, False)
+    p.set_defaults(fn=cmd_project_step)
+
+    p = what.add_parser("link", help="add or change a project link, by url")
+    p.add_argument("--project", required=True, type=project_id)
+    p.add_argument("--url", required=True)
+    p.add_argument("--kind", choices=LINK_KINDS)
+    p.add_argument("--state")
+    p.add_argument("--seen")
+    p.set_defaults(fn=cmd_project_link)
+
+
+def parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(prog="fleet")
+    sub = top.add_subparsers(dest="cmd")
+    sub.required = True
+
+    p = sub.add_parser("row", help="append an outbox row")
+    p.add_argument("--id", required=True)
+    p.add_argument("--state", required=True, choices=["busy", "ask", "done", "wait", "gone"])
+    p.add_argument("--need", default="")
+    p.add_argument("--link", default="")
+    p.add_argument("--item")
+    p.add_argument("--agent", default="system")
+    p.add_argument("--folder")
+    p.add_argument("--pid", type=int, default=0)
+    p.set_defaults(fn=cmd_row)
+
+    p = sub.add_parser("hook", help="write a row from Claude/Codex hook JSON on stdin")
+    p.add_argument("--agent", choices=["claude", "codex"])
+    p.add_argument("payload", nargs="?", help="Codex notify JSON")
+    p.set_defaults(fn=cmd_hook)
+
+    for name, fn in (("rows", cmd_rows), ("inbox", cmd_inbox)):
+        p = sub.add_parser(name)
+        p.add_argument("--json", action="store_true")
+        if name == "inbox":
+            p.add_argument("--state")
+        p.set_defaults(fn=fn)
+
+    p = sub.add_parser("inbox-add", help="append to this host's inbox file")
+    p.add_argument("--id", required=True)
+    p.add_argument("--source", required=True)
+    p.add_argument("--kind", required=True, choices=["task", "answer", "complete"])
+    p.add_argument("--text", required=True)
+    p.add_argument("--folder", default="")
+    p.add_argument("--row", default="")
+    p.add_argument("--ref", default="")
+    p.add_argument("--state", default="new", choices=["new", "dispatched", "done", "dropped"])
+    p.set_defaults(fn=cmd_inbox_add)
+
+    p = sub.add_parser("dispatch", help="start a worker in tmux")
+    p.add_argument("--item", required=True)
+    p.add_argument("--folder", required=True)
+    text = p.add_mutually_exclusive_group(required=True)
+    text.add_argument("--text")
+    text.add_argument("--text-file")
+    p.add_argument("--project", type=project_id)
+    p.add_argument("--step", type=step_id)
+    p.add_argument("--resume", metavar="SESSION")
+    p.add_argument("--role", default="worker", choices=["worker", "plead"])
+    p.add_argument("--settings", metavar="PATH")
+    p.add_argument("--name", type=tmux_name)
+    p.set_defaults(fn=cmd_dispatch)
+
+    project_parser(sub)
+    p = sub.add_parser("projects", help="folded projects of all hosts")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--status")
+    p.set_defaults(fn=cmd_projects)
+
+    p = sub.add_parser("send", help="type text into a row's tmux pane")
+    p.add_argument("--row", required=True)
+    p.add_argument("--text", required=True)
+    p.set_defaults(fn=cmd_send)
+
+    p = sub.add_parser("ask", help="put one question to the human as an ask step")
+    p.add_argument("--project", required=True, type=project_id)
+    p.add_argument("--step", required=True, type=step_id)
+    p.add_argument("--question", required=True)
+    p.add_argument("--rec", required=True, help="the lead's recommendation")
+    p.add_argument("--title")
+    p.add_argument("--link", default="")
+    p.add_argument("--replace", action="store_true", help="ask again a question already open")
+    proof_args(p, True)
+    p.set_defaults(fn=cmd_ask)
+
+    p = sub.add_parser("metrics", help="per-day flow metrics from live and archived files")
+    p.add_argument("--since", type=day)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_metrics)
+
+    p = sub.add_parser("page", help="write the worklog as one static HTML file")
+    p.add_argument("--out", required=True)
+    p.set_defaults(fn=cmd_page)
+
+    sub.add_parser("reap", help="mark rows of dead agents gone").set_defaults(fn=cmd_reap)
+    sub.add_parser("compact", help="compact this host's files").set_defaults(fn=cmd_compact)
+    return top
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parser().parse_args(argv)
+    code: int = args.fn(args)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

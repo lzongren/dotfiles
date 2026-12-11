@@ -32,6 +32,7 @@ SCRIPTS=(
   bin/devbox-status.30s.sh
   bin/dotfiles-tools
   bin/sessions
+  fleet/install.sh
   lib/*.sh
   release/*.sh
   remote-dev/*.sh

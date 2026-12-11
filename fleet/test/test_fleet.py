@@ -1,0 +1,2174 @@
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from dataclasses import dataclass, field
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE))
+
+import fleetlib as fl  # noqa: E402
+
+FLEET = str(HERE / "fleet")
+PROOF = ["--evidence", "a.py:1", "--checked", "read a.py:1, it drops X"]
+
+STUB_TMUX = """#!{python}
+import json, os, subprocess, sys
+with open(os.environ["STUB_LOG"], "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+cmd = sys.argv[1]
+if cmd == "show":
+    print(os.environ.get("STUB_CC", ""))
+elif cmd == "display":
+    print("work:2")
+elif cmd == "display-message":
+    print(json.loads(os.environ.get("STUB_PANES", "{{}}")).get(sys.argv[4], ""))
+elif cmd == "has-session":
+    sys.exit(0 if sys.argv[3] in os.environ.get("STUB_HAVE", "").split(",") else 1)
+elif cmd == "new-session":
+    subprocess.call(sys.argv[sys.argv.index("--") + 1 :])
+"""
+
+STUB_CLAUDE = """#!{python}
+import json, os, sys
+with open(os.environ["STUB_CLAUDE_LOG"], "w") as fh:
+    fh.write(json.dumps(sys.argv[1:]))
+"""
+
+
+def load_script(name: str, file: str) -> Any:
+    loader = SourceFileLoader(name, str(HERE / file))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+def load_of_sync() -> Any:
+    return load_script("of_sync", "of-sync")
+
+
+class FleetCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.log = self.root / "tmux.log"
+        tmux = self.root / "tmux"
+        tmux.write_text(STUB_TMUX.format(python=sys.executable))
+        tmux.chmod(0o755)
+        claude = self.root / "claude"
+        claude.write_text(STUB_CLAUDE.format(python=sys.executable))
+        claude.chmod(0o755)
+        self.env = {
+            "FLEET_DIR": str(self.root / "fleet"),
+            "FLEET_HOST": "hosta",
+            "FLEET_TMUX": str(tmux),
+            "FLEET_CLAUDE": str(claude),
+            "STUB_LOG": str(self.log),
+            "STUB_CLAUDE_LOG": str(self.root / "claude.json"),
+            "FLEET_ICONS": str(self.root / "icons"),
+        }
+        patcher = mock.patch.dict(os.environ, self.env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        unset = ("TMUX_PANE", "FLEET_ITEM", "STUB_CC", "STUB_HAVE", "FLEET_WORKER_SETTINGS")
+        for key in unset + ("FLEET_PROJECT", "FLEET_STEP", "FLEET_ROLE"):
+            os.environ.pop(key, None)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def fleet(
+        self,
+        *args: str,
+        stdin: str = "",
+        env: Optional[Dict[str, str]] = None,
+        cwd: Optional[Path] = None,
+    ) -> "subprocess.CompletedProcess[str]":
+        full = dict(os.environ, **(env or {}))
+        argv = [sys.executable, FLEET] + list(args)
+        run = subprocess.run
+        return run(argv, input=stdin, env=full, capture_output=True, text=True, cwd=cwd)
+
+    def tmux_calls(self) -> List[List[str]]:
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def rows(self) -> Dict[str, fl.Row]:
+        return fl.fold(fl.read(fl.outbox_path()))
+
+
+class LibTest(FleetCase):
+    def test_fold_last_line_per_id_wins(self) -> None:
+        path = fl.outbox_path()
+        for rid, state in (("a", "busy"), ("b", "busy"), ("a", "done")):
+            fl.append(path, {"id": rid, "state": state})
+        with open(str(path), "a") as fh:
+            fh.write("not json\n")
+        folded = fl.fold(fl.read(path))
+        self.assertEqual({k: v["state"] for k, v in folded.items()}, {"a": "done", "b": "busy"})
+
+    def test_long_line_is_cut_below_limit(self) -> None:
+        line = fl.encode({"id": "a", "need": "x" * 10000, "text": "y" * 50})
+        self.assertLess(len(line), fl.MAX_LINE)
+        self.assertEqual(json.loads(line)["text"], "y" * 50)
+
+    def test_compact_keeps_folded_set_and_drops_old_gone(self) -> None:
+        path = fl.outbox_path()
+        for n in range(520):
+            fl.append(path, {"id": "r{}".format(n % 5), "state": "busy", "at": fl.now()})
+        fl.append(path, {"id": "old", "state": "gone", "at": "2000-01-01T00:00:00Z"})
+        fl.append(path, {"id": "new", "state": "gone", "at": fl.now()})
+        self.assertTrue(fl.compact(path))
+        ids = [r["id"] for r in fl.read(path)]
+        self.assertEqual(sorted(ids), ["new", "r0", "r1", "r2", "r3", "r4"])
+        (copy,) = (path.parent.parent / "archive" / path.parent.name).glob(path.name + ".*")
+        self.assertEqual(len(list(fl.read(copy))), 522)
+        self.assertFalse(fl.compact(path))
+
+    def test_two_processes_append_without_loss(self) -> None:
+        path = fl.outbox_path()
+        code = (
+            "import sys; sys.path.insert(0, {here!r}); import fleetlib as fl, pathlib\n"
+            "for n in range(300):\n"
+            "    row = {{'id': sys.argv[1] + str(n), 'need': 'x' * 3000}}\n"
+            "    fl.append(pathlib.Path({path!r}), row)"
+        ).format(here=str(HERE), path=str(path))
+        procs = [subprocess.Popen([sys.executable, "-c", code, tag]) for tag in ("p", "q")]
+        for proc in procs:
+            self.assertEqual(proc.wait(), 0)
+        lines = path.read_text().splitlines()
+        self.assertEqual(len(lines), 600)
+        self.assertEqual(len(fl.fold(fl.read(path))), 600)
+
+    def test_update_is_one_read_modify_write_per_lock(self) -> None:
+        path = fl.projects_path()
+        code = (
+            "import sys; sys.path.insert(0, {here!r}); import fleetlib as fl, pathlib\n"
+            "def add(old):\n"
+            "    row = old or {{'id': 'p', 'steps': []}}\n"
+            "    row['steps'].append(sys.argv[1] + str(n))\n"
+            "    return row\n"
+            "for n in range(40):\n"
+            "    fl.update(pathlib.Path({path!r}), 'p', add)"
+        ).format(here=str(HERE), path=str(path))
+        procs = [subprocess.Popen([sys.executable, "-c", code, tag]) for tag in ("p", "q")]
+        for proc in procs:
+            self.assertEqual(proc.wait(), 0)
+        self.assertEqual(len(fl.fold(fl.read(path))["p"]["steps"]), 80)
+
+    def test_host_from_config_file(self) -> None:
+        os.environ.pop("FLEET_HOST")
+        cfg = self.root / ".config/fleet/host"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text("laptop\n")
+        with mock.patch.object(Path, "home", return_value=self.root):
+            self.assertEqual(fl.host(), "laptop")
+
+
+class PluginTest(FleetCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.settings = self.root / "home/.claude/settings.json"
+        self.backup = Path(str(self.settings) + ".before-fleet")
+        self.plugin = str(HERE / "claude-plugin")
+
+    def register(self, dry: bool = False) -> int:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return fl.register_plugin(self.settings, self.plugin, dry)
+
+    def test_fresh_file_is_created_private(self) -> None:
+        self.assertEqual(self.register(), 0)
+        self.assertEqual(
+            json.loads(self.settings.read_text()), {"env": {fl.PLUGIN_DIRS: self.plugin}}
+        )
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.backup.exists())
+
+    def test_appends_keeping_order_and_backs_up_once(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        old = (
+            '{"model": "m", "env": {"A": "1", "%s": "/p1:/p2", "B": "2"}, "z": [1]}'
+            % fl.PLUGIN_DIRS
+        )
+        self.settings.write_text(old)
+        self.assertEqual(self.register(), 0)
+        data = json.loads(self.settings.read_text())
+        self.assertEqual(list(data), ["model", "env", "z"])
+        self.assertEqual(list(data["env"]), ["A", fl.PLUGIN_DIRS, "B"])
+        self.assertEqual(data["env"][fl.PLUGIN_DIRS], "/p1:/p2:" + self.plugin)
+        self.assertEqual(
+            (self.backup.read_text(), self.backup.stat().st_mode & 0o777), (old, 0o600)
+        )
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o600)
+
+        after = self.settings.read_bytes()
+        self.assertEqual(self.register(), 0)
+        self.assertEqual(self.settings.read_bytes(), after)
+        self.assertEqual(self.backup.read_text(), old)
+        self.assertEqual(
+            sorted(p.name for p in self.settings.parent.iterdir()),
+            ["settings.json", "settings.json.before-fleet"],
+        )
+
+    def test_invalid_json_and_dry_run_change_nothing(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        for text, dry, code in (("{oops", False, 1), ('{"env": []}', False, 1), ("{}", True, 0)):
+            with self.subTest(text=text):
+                self.settings.write_text(text)
+                self.assertEqual(self.register(dry), code)
+                self.assertEqual(self.settings.read_text(), text)
+                self.assertFalse(self.backup.exists())
+
+    def test_symlinked_settings_stays_a_link(self) -> None:
+        real = self.root / "dotfiles-settings.json"
+        real.write_text("{}")
+        self.settings.parent.mkdir(parents=True)
+        self.settings.symlink_to(real)
+        self.assertEqual(self.register(), 0)
+        self.assertTrue(self.settings.is_symlink())
+        self.assertIn(self.plugin, real.read_text())
+
+    def test_install_dry_run_prints_the_change_only(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text("{}")
+        env = dict(os.environ, HOME=str(self.root / "home"), CODEX_HOME=str(self.root / "none"))
+        argv = [str(HERE / "install.sh"), "--dry-run"]
+        done = subprocess.run(argv, env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        want = "+ set env.{}={} in {}".format(fl.PLUGIN_DIRS, self.plugin, self.settings)
+        self.assertIn(want, done.stdout.splitlines())
+        self.assertNotIn("load the hooks plugin", done.stdout)
+        self.assertEqual(self.settings.read_text(), "{}")
+
+    def test_install_on_mac_runs_of_sync_from_a_copy(self) -> None:
+        shims = self.root / "shims"
+        shims.mkdir()
+        (shims / "uname").write_text("#!/bin/sh\necho Darwin\n")
+        (shims / "uname").chmod(0o755)
+        home = self.root / "home"
+        env = dict(os.environ, HOME=str(home), CODEX_HOME=str(self.root / "none"))
+        env["PATH"] = "{}:{}".format(shims, env["PATH"])
+        argv = [str(HERE / "install.sh"), "--dry-run"]
+        done = subprocess.run(argv, env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        runtime = home / ".local/share/fleet-of-sync"
+        want = "+ cp {0}/of-sync {0}/fleetlib.py {1}/".format(HERE, runtime)
+        self.assertIn(want, done.stdout.splitlines())
+        self.assertIn("+ launchctl load -w", done.stdout)
+
+
+class HookTest(FleetCase):
+    def hook(self, payload: Dict[str, Any], **env: str) -> fl.Row:
+        payload = dict({"session_id": "s1", "cwd": "/w/proj"}, **payload)
+        done = self.fleet("hook", stdin=json.dumps(payload), env=env)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, "")
+        return self.rows()["s1"]
+
+    def test_claude_events(self) -> None:
+        cases: List[Tuple[Dict[str, Any], Dict[str, str], str, str]] = [
+            ({"hook_event_name": "SessionStart"}, {}, "done", ""),
+            ({"hook_event_name": "SessionStart", "source": "resume"}, {}, "done", ""),
+            ({"hook_event_name": "SessionStart", "source": "compact"}, {}, "busy", ""),
+            (
+                {"hook_event_name": "UserPromptSubmit", "prompt": "fix it\nnow"},
+                {},
+                "busy",
+                "fix it",
+            ),
+            (
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "AskUserQuestion",
+                    "tool_input": {"questions": [{"question": "Which one?"}]},
+                },
+                {},
+                "ask",
+                "Which one?",
+            ),
+            ({"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion"}, {}, "busy", ""),
+            (
+                {
+                    "hook_event_name": "Notification",
+                    "notification_type": "permission_prompt",
+                    "message": "Claude needs your permission",
+                },
+                {},
+                "ask",
+                "Claude needs your permission",
+            ),
+            (
+                {
+                    "hook_event_name": "PermissionRequest",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "ls"},
+                },
+                {},
+                "ask",
+                "allow Bash ls",
+            ),
+            ({"hook_event_name": "Stop"}, {"STUB_CC": "busy"}, "done", ""),
+            ({"hook_event_name": "Stop"}, {"STUB_CC": "wait"}, "wait", ""),
+            ({"hook_event_name": "SessionEnd"}, {}, "gone", ""),
+        ]
+        for payload, env, state, need in cases:
+            with self.subTest(payload=payload, env=env):
+                row = self.hook(payload, TMUX_PANE="%7", FLEET_ITEM="slack:C1:1", **env)
+                self.assertEqual((row["state"], row["need"]), (state, need))
+                self.assertEqual(row["agent"], "claude")
+                self.assertEqual(row["folder"], "/w/proj")
+                self.assertEqual(row["link"], "tmux:work:2")
+                self.assertEqual(row["item"], "slack:C1:1")
+                self.assertEqual(row["host"], "hosta")
+                self.assertEqual(row["pid"], os.getpid())
+        self.assertIn(["show", "-wv", "-t", "%7", "@cc"], self.tmux_calls())
+
+    def test_rows_carry_project_step_and_role_from_env(self) -> None:
+        env = {"FLEET_PROJECT": "proj:a", "FLEET_STEP": "s1", "FLEET_ROLE": "plead"}
+        row = self.hook({"hook_event_name": "Stop"}, **env)
+        self.assertEqual((row["project"], row["step"], row["role"]), ("proj:a", "s1", "plead"))
+        self.fleet("row", "--id", "s1", "--state", "ask", env={"FLEET_PROJECT": "proj:b"})
+        row = self.rows()["s1"]
+        self.assertEqual((row["project"], row["step"], row["role"]), ("proj:b", "", ""))
+
+    def test_stop_rereads_busy_cc_once(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        for seq, state, reads in ((["busy", "wait"], "wait", 2), (["wait"], "wait", 1)):
+            with self.subTest(seq=seq):
+                calls = iter(seq)
+                read: List[str] = []
+
+                def cc() -> str:
+                    read.append(next(calls))
+                    return read[-1]
+
+                self.assertEqual(cli.hook_state({"hook_event_name": "Stop"}, cc), state)
+                self.assertEqual(len(read), reads)
+
+    def test_idle_notice_leaves_the_row_alone(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        idle = {"hook_event_name": "Notification", "notification_type": "idle_prompt"}
+        self.assertIsNone(cli.hook_state(idle, lambda: ""))
+
+    def test_hook_takes_under_a_second(self) -> None:
+        payload = json.dumps({"session_id": "s1", "cwd": "/w", "hook_event_name": "Stop"})
+        start = time.monotonic()
+        self.fleet("hook", stdin=payload, env={"TMUX_PANE": "%7", "STUB_CC": "busy"})
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_plugin_registers_ask_events(self) -> None:
+        hooks = json.loads((HERE / "claude-plugin/hooks/hooks.json").read_text())["hooks"]
+        self.assertLessEqual({"Notification", "PermissionRequest"}, set(hooks))
+
+    def test_codex_hook_events(self) -> None:
+        cases: List[Tuple[Dict[str, Any], str, str]] = [
+            ({"hook_event_name": "SessionStart"}, "done", ""),
+            ({"hook_event_name": "UserPromptSubmit", "prompt": "go"}, "busy", "go"),
+            (
+                {
+                    "hook_event_name": "PermissionRequest",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "rm x"},
+                },
+                "ask",
+                "allow Bash rm x",
+            ),
+            ({"hook_event_name": "Stop", "last_assistant_message": "All set."}, "done", "All set."),
+            (
+                {
+                    "hook_event_name": "Stop",
+                    "last_assistant_message": "Did x.\n\n**DONE: x works**",
+                },
+                "done",
+                "DONE: x works",
+            ),
+            ({"hook_event_name": "SessionEnd"}, "gone", ""),
+        ]
+        for payload, state, need in cases:
+            with self.subTest(payload=payload):
+                row = self.hook(dict(payload, turn_id="t1", model="m"))
+                self.assertEqual((row["agent"], row["state"], row["need"]), ("codex", state, need))
+                self.assertEqual(row["link"], "")
+
+    def test_codex_notify_argv(self) -> None:
+        payload = {
+            "type": "agent-turn-complete",
+            "thread-id": "th1",
+            "cwd": "/w/cx",
+            "last-assistant-message": "Done.\nmore",
+        }
+        done = self.fleet("hook", "--agent", "codex", json.dumps(payload))
+        self.assertEqual(done.returncode, 0)
+        row = self.rows()["th1"]
+        self.assertEqual((row["agent"], row["state"], row["folder"]), ("codex", "done", "/w/cx"))
+        self.assertEqual(row["need"], "Done.")
+
+    def test_other_events_and_bad_input_write_nothing(self) -> None:
+        for stdin in ('{"hook_event_name": "PreToolUse", "tool_name": "Bash"}', "garbage"):
+            done = self.fleet("hook", stdin=stdin)
+            self.assertEqual(done.returncode, 0)
+        self.assertEqual(self.rows(), {})
+
+
+class CommandTest(FleetCase):
+    def test_row_rows_and_inbox(self) -> None:
+        self.assertEqual(self.fleet("row", "--id", "x", "--state", "ask").returncode, 0)
+        self.fleet("row", "--id", "y", "--state", "busy", env={"FLEET_HOST": "hostb"})
+        rows = json.loads(self.fleet("rows", "--json").stdout)
+        self.assertEqual(
+            sorted((r["host"], r["id"]) for r in rows), [("hosta", "x"), ("hostb", "y")]
+        )
+        self.fleet("inbox-add", "--id", "i2", "--source", "slack", "--kind", "task", "--text", "b")
+        add = ["inbox-add", "--id", "i3", "--source", "slack", "--kind", "task", "--text", "c"]
+        self.fleet(*(add + ["--state", "done"]))
+        items = json.loads(self.fleet("inbox", "--state", "new", "--json").stdout)
+        self.assertEqual([i["id"] for i in items], ["i2"])
+
+    def test_reap_marks_dead_pid_gone(self) -> None:
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        me = os.getpid()
+        path = fl.outbox_path()
+        fl.append(path, {"id": "dead", "state": "busy", "pid": dead.pid})
+        fl.append(path, {"id": "live", "state": "busy", "pid": me, "start": fl.proc_start(me)})
+        fl.append(path, {"id": "reused", "state": "ask", "pid": me, "start": "Thu Jan  1 1970"})
+        fl.append(path, {"id": "nopid", "state": "busy", "pid": 0})
+        self.assertEqual(self.fleet("reap").returncode, 0)
+        states = {k: v["state"] for k, v in self.rows().items()}
+        self.assertEqual(
+            states, {"dead": "gone", "live": "busy", "reused": "gone", "nopid": "busy"}
+        )
+
+    def test_dispatch_starts_unique_tmux_session(self) -> None:
+        mac = fl.fleet_dir() / "inbox" / "mac.jsonl"
+        fl.append(mac, {"id": "of:9", "source": "omnifocus", "kind": "task", "state": "new"})
+        folder = self.root / "proj"
+        folder.mkdir()
+        done = self.fleet(
+            "dispatch",
+            "--item",
+            "of:9",
+            "--folder",
+            str(folder),
+            "--text",
+            "do x",
+            env={"STUB_HAVE": "=cc-proj"},
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        sid = done.stdout.strip()
+        start = [c for c in self.tmux_calls() if c[0] == "new-session"]
+        self.assertEqual(
+            start,
+            [
+                ["new-session", "-d", "-s", "cc-proj-2", "-c", str(folder), "-e", "FLEET_ITEM=of:9"]
+                + [
+                    "-e",
+                    "FLEET_ROLE=worker",
+                    "--",
+                    self.env["FLEET_CLAUDE"],
+                    "--session-id",
+                    sid,
+                    "-n",
+                    "cc-proj-2",
+                ]
+                + ["--", "do x"]
+            ],
+        )
+        item = json.loads(self.fleet("inbox", "--json").stdout)[0]
+        self.assertEqual((item["state"], item["source"]), ("dispatched", "omnifocus"))
+        self.assertTrue(fl.inbox_path().exists())
+
+    def test_dispatch_text_with_dash_is_the_prompt(self) -> None:
+        done = self.fleet("dispatch", "--item", "i", "--folder", str(self.root), "--text=--version")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        argv = json.loads((self.root / "claude.json").read_text())
+        name = "cc-" + self.root.name.replace(".", "_")
+        self.assertEqual(argv, ["--session-id", done.stdout.strip(), "-n", name, "--", "--version"])
+
+    def test_inbox_folds_lead_state_over_mac_keeping_text(self) -> None:
+        mac = fl.fleet_dir() / "inbox" / "mac.jsonl"
+        fl.append(mac, {"id": "of:9", "state": "new", "text": "do x", "folder": "", "ref": "r"})
+        fl.append(
+            fl.inbox_path(), {"id": "of:9", "state": "dispatched", "text": "", "folder": "/w"}
+        )
+        for cmd in (["inbox", "--json"], ["rows", "--json"]):
+            self.assertIsInstance(json.loads(self.fleet(*cmd).stdout), list)
+        items = json.loads(self.fleet("inbox", "--json").stdout)
+        self.assertEqual(
+            [(i["state"], i["text"], i["folder"], i["ref"]) for i in items],
+            [("dispatched", "do x", "/w", "r")],
+        )
+        self.assertEqual(json.loads(self.fleet("inbox", "--state", "new", "--json").stdout), [])
+
+    def test_install_runs_from_any_cwd(self) -> None:
+        env = dict(os.environ, HOME=str(self.root), CODEX_HOME=str(self.root / "codex"))
+        env["CDPATH"] = ".:" + str(self.root)
+        want = "+ ln -sfn {}/fleet {}/.local/bin/fleet".format(HERE, self.root)
+        for cwd, script in (
+            (HERE.parent, "fleet/install.sh"),
+            (self.root, str(HERE / "install.sh")),
+        ):
+            with self.subTest(cwd=cwd):
+                argv = [script, "--dry-run"]
+                done = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(want, done.stdout.splitlines())
+
+    def test_send_types_text_then_enter(self) -> None:
+        fl.append(fl.outbox_path(), {"id": "r", "state": "ask", "link": "tmux:work:2"})
+        fl.append(fl.outbox_path(), {"id": "nolink", "state": "ask", "link": ""})
+        self.assertEqual(self.fleet("send", "--row", "r", "--text", "yes").returncode, 0)
+        self.assertEqual(
+            self.tmux_calls(),
+            [["send-keys", "-t", "=work:2", "-l", "yes"], ["send-keys", "-t", "=work:2", "Enter"]],
+        )
+        self.assertEqual(self.fleet("send", "--row", "nolink", "--text", "x").returncode, 1)
+
+
+@dataclass
+class Obj:
+    id: str
+    name: str
+    note: str = ""
+    kind: str = "task"
+    status: str = "active"
+    done_at: str = ""
+    flagged: bool = False
+    tags: List[str] = field(default_factory=list)
+    project: str = ""
+    due: str = ""
+    defer: str = ""
+
+    @property
+    def completed(self) -> bool:
+        return self.status in ("done", "dropped")
+
+
+class ProjectTest(FleetCase):
+    def project(self, pid: str = "proj:a") -> fl.Row:
+        return fl.fold(fl.read(fl.projects_path()))[pid]
+
+    def ok(self, *args: str) -> None:
+        done = self.fleet(*args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_set_creates_with_title_then_merges(self) -> None:
+        done = self.fleet("project", "set", "--id", "proj:a", "--note", "x")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("needs --title", done.stderr)
+        self.assertFalse(fl.projects_path().exists())
+        for bad in (["--id", "a"], ["--id", "proj:a#1"], ["--due", "12/09"], ["--status", "x"]):
+            with self.subTest(bad=bad):
+                argv = ["project", "set", "--id", "proj:a", "--title", "A"] + bad
+                self.assertEqual(self.fleet(*argv).returncode, 2)
+
+        self.ok("project", "set", "--id", "proj:a", "--title", "A", "--item", "slack:C:1")
+        rec = self.project()
+        self.assertEqual(
+            {k: rec[k] for k in rec if k not in ("at", "status_at")},
+            {
+                "v": 1,
+                "id": "proj:a",
+                "title": "A",
+                "folder": "",
+                "status": "active",
+                "note": "",
+                "tags": [],
+                "flagged": False,
+                "due": "",
+                "defer": "",
+                "items": ["slack:C:1"],
+                "steps": [],
+                "phase": "build",
+                "links": [],
+                "owner": "lead",
+            },
+        )
+        born = rec["status_at"]
+        self.ok(
+            *["project", "set", "--id", "proj:a", "--folder", "Fleet/Reviews", "--flagged"]
+            + ["--tag", "person/alice", "--tag", "kind/review", "--due", "2026-1-5"]
+            + ["--item", "slack:C:1", "--item", "slack:C:2", "--note", "half way"]
+        )
+        rec = self.project()
+        self.assertEqual(
+            (rec["title"], rec["folder"], rec["flagged"], rec["tags"], rec["due"], rec["note"]),
+            ("A", "Fleet/Reviews", True, ["person/alice", "kind/review"], "2026-01-05", "half way"),
+        )
+        self.assertEqual((rec["items"], rec["status_at"]), (["slack:C:1", "slack:C:2"], born))
+        self.ok("project", "set", "--id", "proj:a", "--no-flagged", "--tag", "", "--status", "hold")
+        rec = self.project()
+        self.assertEqual((rec["flagged"], rec["tags"], rec["status"]), (False, [], "hold"))
+        self.assertEqual(rec["status_at"], rec["at"])
+
+    def test_step_upserts_and_stamps_state_changes(self) -> None:
+        step = ["project", "step", "--project", "proj:a", "--id", "s1"]
+        self.assertIn("no project proj:a", self.fleet(*step, "--title", "T").stderr)
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.assertIn("needs --title", self.fleet(*step).stderr)
+        self.ok(*step, "--title", "Review", "--tag", "person/bob", "--due", "2026-12-10")
+        first = self.project()["steps"]
+        self.assertEqual(
+            first,
+            [
+                {
+                    "id": "s1",
+                    "title": "Review",
+                    "state": "todo",
+                    "tags": ["person/bob"],
+                    "due": "2026-12-10",
+                    "need": "",
+                    "kind": "work",
+                    "session": "",
+                    "at": first[0]["at"],
+                }
+            ],
+        )
+        with mock.patch.object(fl, "now", return_value="2999-01-01T00:00:00Z"):
+            cli = load_script("fleet_cli", "fleet")
+            cli.main(step[:] + ["--need", "reading"])
+            self.assertEqual(self.project()["steps"][0]["at"], first[0]["at"])
+            cli.main(step[:] + ["--state", "busy"])
+        rec = self.project()
+        self.assertEqual(rec["steps"][0]["at"], "2999-01-01T00:00:00Z")
+        self.assertEqual(
+            (rec["steps"][0]["state"], rec["steps"][0]["need"], rec["steps"][0]["tags"]),
+            ("busy", "reading", ["person/bob"]),
+        )
+        self.assertEqual(self.fleet(*step, "--state", "later").returncode, 2)
+
+    def test_twenty_steps_at_most(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        cli = load_script("fleet_cli", "fleet")
+        for n in range(20):
+            cli.main(["project", "step", "--project", "proj:a", "--id", str(n), "--title", "t"])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            cli.main(["project", "step", "--project", "proj:a", "--id", "x", "--title", "t"])
+        self.assertEqual(len(self.project()["steps"]), 20)
+        cli.main(["project", "step", "--project", "proj:a", "--id", "3", "--state", "done"])
+        self.assertEqual(self.project()["steps"][3]["state"], "done")
+
+    def test_long_note_and_needs_are_cut_to_one_line(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        cli.main(["project", "set", "--id", "proj:a", "--title", "A", "--note", "n" * 5000])
+        self.assertEqual(self.project()["note"], "n" * cli.NOTE_MAX)
+        step = ["project", "step", "--project", "proj:a", "--title", "t", "--id"]
+        cli.main(step + ["s0", "--need", "\u00e9" * 3000])
+        cli.main(step + ["s1", "--need", "short"])
+        line = fl.projects_path().read_bytes().splitlines()[-1]
+        self.assertLess(len(line) + 1, fl.MAX_LINE)
+        self.assertGreater(len(line) + 1, fl.MAX_LINE - 100)
+        rec = json.loads(line)
+        note, need = rec["note"], rec["steps"][0]["need"]
+        self.assertTrue(500 < len(note) < cli.NOTE_MAX and set(note) == {"n"})
+        self.assertTrue(500 < len(need) < 3000 and set(need) == {"\u00e9"})
+        self.assertEqual(rec["steps"][1]["need"], "short")
+
+    def test_projects_lists_all_hosts_and_filters(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        b = ["project", "set", "--id", "proj:b", "--title", "B", "--status", "done"]
+        self.fleet(*b, env={"FLEET_HOST": "hostb"})
+        both = json.loads(self.fleet("projects", "--json").stdout)
+        self.assertEqual(sorted(p["id"] for p in both), ["proj:a", "proj:b"])
+        done = json.loads(self.fleet("projects", "--json", "--status", "done").stdout)
+        self.assertEqual([p["id"] for p in done], ["proj:b"])
+        self.assertEqual(
+            self.fleet("projects").stdout.splitlines(),
+            ["active\tproj:a\tA\t"] + ["done\tproj:b\tB\t"],
+        )
+
+    def test_dispatch_joins_the_worker_to_a_step(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        base = ["dispatch", "--item", "i", "--folder", str(self.root), "--text", "go"]
+        for extra, err in (
+            (["--step", "s1"], "--step needs --project"),
+            (["--project", "proj:b"], "no project proj:b"),
+            (["--project", "proj:a", "--step", "s2"], "no step s2"),
+        ):
+            with self.subTest(extra=extra):
+                done = self.fleet(*(base + extra))
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(err, done.stderr)
+        self.assertEqual(self.tmux_calls(), [])
+
+        settings = str(self.root / "worker.json")
+        argv = base + ["--project", "proj:a", "--step", "s1"]
+        done = self.fleet(*argv, env={"FLEET_WORKER_SETTINGS": settings})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        start = [c for c in self.tmux_calls() if c[0] == "new-session"][0]
+        first, last = start.index("-c") + 2, start.index("--")
+        env = start[first:last]
+        self.assertEqual(
+            env,
+            ["-e", "FLEET_ITEM=i", "-e", "FLEET_ROLE=worker"]
+            + ["-e", "FLEET_PROJECT=proj:a", "-e", "FLEET_STEP=s1"]
+            + ["-e", "FLEET_WORKER_SETTINGS=" + settings],
+        )
+        claude = json.loads((self.root / "claude.json").read_text())
+        self.assertEqual(claude[4:], ["--settings", settings, "--", "go"])
+        step = self.project()["steps"][0]
+        self.assertEqual((step["state"], step["session"]), ("busy", done.stdout.strip()))
+        self.assertEqual(step["name"], start[start.index("-s") + 1])
+        self.assertEqual(self.fleet(*argv, "--name", "yarrow").returncode, 0)
+        self.assertEqual(self.project()["steps"][0]["name"], "yarrow")
+
+    def test_phase_owner_and_step_kind_session(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        for bad in (["--phase", "x"], ["--owner", "boss"], ["--owner", "plead:"]):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.fleet("project", "set", "--id", "proj:a", *bad).returncode, 2)
+        self.ok("project", "set", "--id", "proj:a", "--phase", "review", "--owner", "plead:ana")
+        rec = self.project()
+        self.assertEqual((rec["phase"], rec["owner"], rec["title"]), ("review", "plead:ana", "A"))
+        step = ["project", "step", "--project", "proj:a", "--id", "s1"]
+        self.ok(*step, "--title", "Fix", "--kind", "review-fix", "--session", "sid-1")
+        self.ok(*step, "--need", "on it")
+        got = self.project()["steps"][0]
+        self.assertEqual(
+            (got["kind"], got["session"], got["need"]), ("review-fix", "sid-1", "on it")
+        )
+        self.assertEqual(self.fleet(*step, "--kind", "later").returncode, 2)
+
+    def test_link_upserts_by_url(self) -> None:
+        link = ["project", "link", "--project", "proj:a", "--url"]
+        self.assertIn("no project proj:a", self.fleet(*link, "u0", "--kind", "cr").stderr)
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.assertIn("needs --kind", self.fleet(*link, "u0").stderr)
+        self.assertEqual(self.fleet(*link, "u0", "--kind", "mr").returncode, 2)
+        self.ok(*link, "u0", "--kind", "pr", "--state", "draft")
+        self.ok(*link, "u0", "--state", "open", "--seen", "t1")
+        self.ok(*link, "u1", "--kind", "pipeline")
+        self.assertEqual(
+            self.project()["links"],
+            [
+                {"url": "u0", "kind": "pr", "state": "open", "seen": "t1"},
+                {"url": "u1", "kind": "pipeline", "state": "", "seen": ""},
+            ],
+        )
+        for n in range(2, 10):
+            self.ok(*link, "u{}".format(n), "--kind", "ticket")
+        done = self.fleet(*link, "u10", "--kind", "ticket")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("has 10 links already", done.stderr)
+        self.ok(*link, "u9", "--state", "closed")
+        self.assertEqual(len(self.project()["links"]), 10)
+
+    def test_fit_cuts_the_note_but_never_a_link(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        cli.main(["project", "set", "--id", "proj:a", "--title", "A", "--note", "n" * 1500])
+        link = ["project", "link", "--project", "proj:a", "--kind", "cr", "--url"]
+        for n in range(7):
+            cli.main(link + ["https://x/{}".format(n), "--state", "s" * 300, "--seen", "w" * 100])
+        line = fl.projects_path().read_bytes().splitlines()[-1]
+        self.assertLess(len(line) + 1, fl.MAX_LINE)
+        rec = json.loads(line)
+        self.assertLess(len(rec["note"]), 1500)
+        self.assertEqual(len(rec["links"]), 7)
+        self.assertTrue(all((len(x["state"]), len(x["seen"])) == (300, 100) for x in rec["links"]))
+        before = fl.projects_path().read_bytes()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            for n in range(7, 10):
+                cli.main(link + ["https://x/{}".format(n), "--state", "s" * 300])
+                before = fl.projects_path().read_bytes()
+        self.assertIn("does not fit in one line", str(stop.exception))
+        self.assertEqual(fl.projects_path().read_bytes(), before)
+
+    def test_dispatch_resume_role_settings_name_and_text_file(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        folder = self.root / "new" / "dev"
+        prompt = self.root / "prompt.md"
+        prompt.write_text("/loop 10m\nread the mandate\n", encoding="utf-8")
+        base = ["dispatch", "--item", "i", "--folder", str(folder)]
+        extras: List[List[str]] = [[], ["--text", "a", "--text-file", str(prompt)]]
+        for extra in extras:
+            with self.subTest(extra=extra):
+                self.assertEqual(self.fleet(*(base + extra)).returncode, 2)
+        missing = self.fleet(*(base + ["--text-file", str(self.root / "nope")]))
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("cannot read --text-file", missing.stderr)
+        big = self.fleet(*base, "--text", "x" * 10001)
+        self.assertEqual(big.returncode, 1)
+        self.assertIn("prompt is over 10000 bytes", big.stderr)
+        taken = self.fleet(*base, "--text", "x", "--name", "pl-a", env={"STUB_HAVE": "=pl-a"})
+        self.assertEqual(taken.returncode, 1)
+        self.assertIn("tmux session pl-a exists", taken.stderr)
+        self.assertEqual(self.fleet(*base, "--text", "x", "--name", "a.b").returncode, 2)
+        self.assertFalse(folder.exists())
+
+        argv = base + ["--text-file", str(prompt), "--project", "proj:a", "--step", "s1"]
+        argv += ["--role", "plead", "--name", "pl-a", "--settings", "s/lead.json"]
+        argv += ["--resume", "sid-old"]
+        done = self.fleet(*argv, env={"FLEET_WORKER_SETTINGS": "/s/worker.json"}, cwd=self.root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "sid-old")
+        self.assertTrue(folder.is_dir())
+        start = [c for c in self.tmux_calls() if c[0] == "new-session"][-1]
+        self.assertEqual(start[:6], ["new-session", "-d", "-s", "pl-a", "-c", str(folder)])
+        self.assertIn("FLEET_ROLE=plead", start)
+        claude = json.loads((self.root / "claude.json").read_text())
+        self.assertEqual(
+            claude,
+            ["--resume", "sid-old", "-n", "pl-a", "--settings", str(self.root / "s/lead.json")]
+            + ["--", "/loop 10m\nread the mandate\n"],
+        )
+        step = self.project()["steps"][0]
+        self.assertEqual((step["session"], step["folder"]), ("sid-old", str(folder)))
+        other = base[:4] + [str(self.root), "--text", "x", "--project", "proj:a", "--step", "s1"]
+        moved = self.fleet(*other, "--resume", "sid-old")
+        self.assertEqual(moved.returncode, 1)
+        self.assertIn("ran in {}; resume there".format(folder), moved.stderr)
+        home = self.fleet(*base, "--text", "x", env={"FLEET_WORKER_SETTINGS": "~/w.json"})
+        self.assertEqual(home.returncode, 0, home.stderr)
+        claude = json.loads((self.root / "claude.json").read_text())
+        self.assertIn(os.path.expanduser("~/w.json"), claude)
+
+    def ask(self, *argv: str, at: str, host: str = "hosta") -> str:
+        cli = load_script("fleet_cli", "fleet")
+        out = io.StringIO()
+        with mock.patch.object(fl, "now", return_value=at), mock.patch.dict(
+            os.environ, {"FLEET_HOST": host}
+        ), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["ask"] + list(argv) + PROOF), 0)
+        return out.getvalue()
+
+    def test_only_the_lead_sets_allow_tags_and_wait_is_a_step_kind(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["project", "step", "--project", "proj:a", "--id", "s1", "--tag", "allow/self-dm"]
+        for role in ("worker", "plead", ""):
+            got = self.fleet(*step, env={"FLEET_ROLE": role})
+            self.assertNotEqual(got.returncode, 0, role)
+            self.assertIn("only the lead", got.stderr)
+        tag = ["project", "set", "--id", "proj:a", "--tag", "allow/x"]
+        self.assertNotEqual(self.fleet(*tag, env={"FLEET_ROLE": "worker"}).returncode, 0)
+        self.assertEqual(
+            self.fleet(
+                *step, "--title", "W", "--kind", "wait", env={"FLEET_ROLE": "lead"}
+            ).returncode,
+            0,
+        )
+        (made,) = json.loads(self.fleet("projects", "--json").stdout)[0]["steps"]
+        self.assertEqual((made["tags"], made["kind"]), (["allow/self-dm"], "wait"))
+
+    def test_a_project_lead_only_adds_its_grant_tag_and_only_the_lead_drops_one(self) -> None:
+        for pid in ("proj:a", "proj:b"):
+            self.ok("project", "set", "--id", pid, "--title", pid)
+        fam = {"FLEET_ROLE": "plead", "FLEET_PROJECT": "proj:a"}
+
+        def step(pid: str, *tags: str) -> List[str]:
+            flags = [word for tag in tags for word in ("--tag", tag)]
+            return ["project", "step", "--project", pid, "--id", "s1", "--title", "S", *flags]
+
+        refused = [
+            (step("proj:b", "allow/aws-admin"), fam),
+            (step("proj:a", "allow/self-dm"), fam),
+            (["project", "set", "--id", "proj:a", "--tag", "allow/aws-admin"], fam),
+            (
+                step("proj:a", "allow/aws-admin"),
+                {"FLEET_ROLE": "worker", "FLEET_PROJECT": "proj:a"},
+            ),
+            (step("proj:a", "allow/aws-admin"), {"FLEET_ROLE": ""}),
+        ]
+        for argv, env in refused:
+            got = self.fleet(*argv, env=env)
+            self.assertNotEqual(got.returncode, 0, (argv, env))
+            self.assertIn("only the lead", got.stderr)
+        self.assertEqual(self.fleet(*step("proj:a", "allow/aws-admin", "x"), env=fam).returncode, 0)
+        lead = {"FLEET_ROLE": "lead"}
+        self.assertEqual(self.fleet(*step("proj:a", "allow/self-dm"), env=lead).returncode, 0)
+        self.assertEqual(self.fleet(*step("proj:a", "y"), env=fam).returncode, 0)
+        self.assertEqual(
+            self.fleet(*step("proj:a", "z"), env={"FLEET_ROLE": "worker"}).returncode, 0
+        )
+
+        def tags() -> List[str]:
+            projects = json.loads(self.fleet("projects", "--json").stdout)
+            (made,) = next(p for p in projects if p["id"] == "proj:a")["steps"]
+            return list(made["tags"])
+
+        self.assertEqual(tags(), ["z", "allow/self-dm"])
+        self.assertEqual(self.fleet(*step("proj:a", "z"), env=lead).returncode, 0)
+        self.assertEqual(tags(), ["z"])
+
+    def pane(self, **env: str) -> int:
+        proc = subprocess.Popen(["sleep", "60"], env=dict(os.environ, **env))
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc.pid
+
+    def test_agent_roles_limit_send_dispatch_and_ask(self) -> None:
+        panes = {
+            "=fleet-lead:1": self.pane(FLEET_ROLE="lead"),
+            "=w:1": self.pane(FLEET_ROLE="worker", FLEET_PROJECT="proj:a"),
+            "=x:1": self.pane(FLEET_ROLE="worker", FLEET_PROJECT="proj:b"),
+        }
+        os.environ["STUB_PANES"] = json.dumps(panes)
+        rows = (
+            ("lead", "lead", "", "fleet-lead:1"),
+            ("w", "worker", "proj:a", "w:1"),
+            ("x", "worker", "proj:b", "x:1"),
+            ("forged", "worker", "proj:a", "fleet-lead:1"),
+        )
+        for rid, role, project, link in rows:
+            row = {"id": rid, "role": role, "project": project, "link": "tmux:" + link}
+            fl.append(fl.outbox_path(), row)
+        worker = str(self.root / "worker.json")
+        Path(worker).write_text("{}")
+        fam = {"FLEET_ROLE": "plead", "FLEET_PROJECT": "proj:a", "FLEET_WORKER_SETTINGS": worker}
+        lead = {"FLEET_ROLE": "lead", "FLEET_WORKER_SETTINGS": worker}
+        send = ["send", "--text", "hi", "--row"]
+        cases = [
+            ("lead", {"FLEET_ROLE": "worker"}, False),
+            ("w", {"FLEET_ROLE": "worker"}, False),
+            ("lead", fam, False),
+            ("x", fam, False),
+            ("forged", fam, False),
+            ("w", fam, True),
+            ("lead", lead, False),
+            ("forged", lead, False),
+            ("x", lead, True),
+            ("w", {"FLEET_ROLE": "bogus"}, False),
+        ]
+        if not Path("/proc/self/environ").exists():
+            cases = [c for c in cases if c[0] != "forged" and c != ("lead", lead, False)]
+        for rid, env, ok in cases:
+            with self.subTest(row=rid, env=env):
+                self.assertEqual(self.fleet(*send, rid, env=env).returncode == 0, ok)
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "set", "--id", "proj:b", "--title", "B")
+        go = ["dispatch", "--item", "i", "--folder", str(self.root / "d"), "--text", "x"]
+        for extra, env, err in (
+            ([], {"FLEET_ROLE": "worker", "FLEET_WORKER_SETTINGS": worker}, "not allowed"),
+            ([], {"FLEET_ROLE": "lead"}, "only with FLEET_WORKER_SETTINGS"),
+            (["--settings", str(self.root / "o.json")], lead, "only with FLEET_WORKER_SETTINGS"),
+            (["--project", "proj:a", "--role", "plead"], fam, "only workers in its own project"),
+            (["--project", "proj:b"], fam, "only workers in its own project"),
+        ):
+            with self.subTest(extra=extra, env=env):
+                got = self.fleet(*go, *extra, env=env)
+                self.assertNotEqual(got.returncode, 0)
+                self.assertIn(err, got.stderr)
+        self.assertEqual(self.fleet(*go, "--settings", worker, env=lead).returncode, 0)
+        done = self.fleet(*go, "--project", "proj:a", env=fam)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        start = [c for c in self.tmux_calls() if c[0] == "new-session"][-1]
+        self.assertIn("FLEET_WORKER_SETTINGS=" + worker, start)
+        ask = [
+            "ask",
+            "--project",
+            "proj:a",
+            "--step",
+            "q",
+            "--question",
+            "Q?",
+            "--rec",
+            "R",
+            *PROOF,
+        ]
+        for role in ("worker", "plead"):
+            got = self.fleet(*ask, env={"FLEET_ROLE": role})
+            self.assertNotEqual(got.returncode, 0, role)
+            self.assertIn("not allowed for FLEET_ROLE=" + role, got.stderr)
+
+    @unittest.skipUnless(Path("/proc/self/environ").exists(), "needs /proc")
+    def test_a_child_cannot_drop_or_forge_its_session_env(self) -> None:
+        open_json = str(self.root / "open.json")
+        worker = str(self.root / "worker.json")
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "set", "--id", "proj:b", "--title", "B")
+        fl.append(fl.outbox_path(), {"id": "r", "link": "tmux:w:1"})
+        os.environ["STUB_PANES"] = json.dumps({"=w:1": self.pane(FLEET_ROLE="worker")})
+        go = "dispatch --item i --folder {} --text x".format(self.root / "d")
+        for env, inner in (
+            ({"FLEET_ROLE": "worker"}, "env -u FLEET_ROLE {fleet} send --row r --text hi"),
+            (
+                {"FLEET_ROLE": "worker"},
+                "FLEET_ROLE=lead {fleet} ask --project proj:a --step q" " --question Q --rec R",
+            ),
+            (
+                {"FLEET_ROLE": "plead", "FLEET_PROJECT": "proj:a", "FLEET_WORKER_SETTINGS": worker},
+                "FLEET_WORKER_SETTINGS={o} {fleet} " + go + " --project proj:a --settings {o}",
+            ),
+            (
+                {"FLEET_ROLE": "plead", "FLEET_PROJECT": "proj:a", "FLEET_WORKER_SETTINGS": worker},
+                "FLEET_PROJECT=proj:b {fleet} " + go + " --project proj:b",
+            ),
+        ):
+            command = inner.format(fleet="{} {}".format(sys.executable, FLEET), o=open_json)
+            with self.subTest(command=command):
+                got = subprocess.run(
+                    ["bash", "-c", command + "; exit $?"],
+                    env=dict(os.environ, **env),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(got.returncode, 0, got.stderr)
+        self.assertEqual([c for c in self.tmux_calls() if c[0] in ("send-keys", "new-session")], [])
+
+    def test_a_busy_step_needs_a_crew_session_not_the_lead(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        fl.append(fl.outbox_path(), {"id": "lead-sid", "role": "lead"})
+        fl.append(fl.outbox_path(), {"id": "w-sid", "role": "worker", "project": "proj:a"})
+        step = ["project", "step", "--project", "proj:a", "--id", "s1", "--title", "Watch"]
+        lead = {"FLEET_ROLE": "lead"}
+        for extra in ([], ["--session", "lead-sid"]):
+            got = self.fleet(*step, "--state", "busy", *extra, env=lead)
+            self.assertNotEqual(got.returncode, 0, extra)
+            self.assertIn("needs a crew session", got.stderr)
+        self.assertEqual(self.fleet(*step, "--state", "todo", env=lead).returncode, 0)
+        got = self.fleet(*step, "--state", "busy", "--session", "w-sid", env=lead)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(self.fleet(*step, "--state", "busy").returncode, 0)
+        wait = ["project", "step", "--project", "proj:a", "--id", "w1", "--title", "Wait: x"]
+        got = self.fleet(*wait, "--kind", "wait", "--state", "busy", "--waiting-on", "x", env=lead)
+        self.assertEqual(got.returncode, 0, got.stderr)
+
+    def test_the_ask_line_shows_two_short_evidence_entries(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        ask: Dict[str, Any] = {
+            "project": "p",
+            "step": "q",
+            "question": "Q",
+            "rec": "R",
+            "checked": "c",
+        }
+        ask["evidence"] = ["a.py:{}".format(i) + "x" * 200 for i in range(4)]
+        line = cli.ask_line(ask, full=True)
+        self.assertIn("(+2)", line)
+        self.assertNotIn("a.py:2", line)
+        self.assertLess(len(line), 600)
+
+    def test_step_rec_answer_and_waiting_on_round_trip(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["project", "step", "--project", "proj:a", "--id", "s1"]
+        self.ok(*step, "--title", "T", "--rec", "take B", "--waiting-on", "user")
+        self.ok(*step, "--state", "done", "--answer", "B it is", "--waiting-on", "lead")
+        self.assertEqual(self.fleet(*step, "--waiting-on", "two words").returncode, 2)
+        (got,) = json.loads(self.fleet("projects", "--json").stdout)[0]["steps"]
+        self.assertEqual(
+            (got["rec"], got["answer"], got["waiting_on"], got["state"]),
+            ("take B", "B it is", "lead", "done"),
+        )
+        cli = load_script("fleet_cli", "fleet")
+        cli.main(step + ["--rec", "r" * 5000, "--answer", "a" * 5000])
+        line = fl.projects_path().read_bytes().splitlines()[-1]
+        self.assertLess(len(line) + 1, fl.MAX_LINE)
+
+    def test_ask_refusals_write_nothing(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        first = ["--project", "proj:a", "--step", "q1", "--question", "Ship it now?", "--rec", "y"]
+        self.ask(*first, at="2026-12-01T10:00:00Z")
+        lines = fl.projects_path().read_bytes()
+        base = ["ask", "--project", "proj:a", "--step", "q2", *PROOF]
+        for argv, why in (
+            (["--question", "  ", "--rec", "r"], "non-empty --question"),
+            (["--question", "q" * 601, "--rec", "r"], "over 600 characters"),
+            (["--question", "Why?", "--rec", " "], "non-empty --rec"),
+            (["--question", " ship  IT, now! ", "--rec", "r"], "step q1 asks this already"),
+        ):
+            with self.subTest(why=why):
+                done = self.fleet(*(base + argv))
+                self.assertEqual(done.returncode, 2)
+                self.assertEqual(len(done.stderr.splitlines()), 1)
+                self.assertIn(why, done.stderr)
+        self.assertEqual(fl.projects_path().read_bytes(), lines)
+        self.assertEqual(len(fl.asks_path().read_text().splitlines()), 1)
+
+    def test_ask_writes_step_and_asks_file_and_prints_the_post_line(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.fleet("project", "set", "--id", "proj:b", "--title", "B", env={"FLEET_HOST": "hostb"})
+        out = ""
+        for n in range(6):
+            pid, host = ("proj:b", "hostb") if n % 2 else ("proj:a", "hosta")
+            argv = ["--project", pid, "--step", "q{}".format(n), "--question", "Q {}?".format(n)]
+            argv += ["--rec", "R {}".format(n), "--link", "https://x/{}".format(n)]
+            out = self.ask(*argv, at="2026-12-01T10:00:0{}Z".format(n), host=host)
+        line = "ASK proj:{1}#q{0}: Q {0}? (rec: R {0}) https://x/{0}"
+        shown = [line.format(n, "ab"[n % 2]) for n in range(1, 6)]
+        stamps = ["2026-12-01T10:00:0{}Z ".format(n) for n in range(1, 6)]
+        how = "answer: reply to this self-DM message, or tick in OmniFocus = rec, or note"
+        how += " 'answer: ...'"
+        last = shown[-1] + " | evidence: a.py:1 | checked: read a.py:1, it drops X | " + how
+        self.assertEqual(out.splitlines(), [a + b for a, b in zip(stamps, shown)] + [last])
+        row = next(fl.read(fl.asks_path()))
+        keys = ["at", "project", "step", "question", "rec", "link"]
+        self.assertEqual(
+            [row[k] for k in keys],
+            ["2026-12-01T10:00:00Z", "proj:a", "q0", "Q 0?", "R 0", "https://x/0"],
+        )
+        step = self.project()["steps"][0]
+        keys = ["id", "title", "kind", "state", "waiting_on", "need", "rec"]
+        self.assertEqual(
+            [step[k] for k in keys], ["q0", "Q 0?", "ask", "ask", "user", "Q 0?", "R 0"]
+        )
+
+    def test_ask_reword_check(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "set", "--id", "proj:c", "--title", "C")
+        at = "2026-12-01T10:00:00Z"
+        self.ask(
+            "--project",
+            "proj:a",
+            "--step",
+            "q1",
+            "--question",
+            "Merge the PR?",
+            "--rec",
+            "y",
+            at=at,
+        )
+        again = ["--step", "q2", "--question", "merge  the pr", "--rec", "y"]
+        self.assertEqual(self.fleet("ask", "--project", "proj:a", *again, *PROOF).returncode, 2)
+        self.ask("--project", "proj:c", *again, at=at)
+        self.ask("--project", "proj:a", *again, "--replace", "--title", "Again", at=at)
+        other = ["--step", "q3", "--question", "Merge the docs PR?", "--rec", "n"]
+        self.ask("--project", "proj:a", *other, at=at)
+        for sid in ("q1", "q2"):
+            self.ok("project", "step", "--project", "proj:a", "--id", sid, "--state", "done")
+        self.ask(
+            "--project",
+            "proj:a",
+            "--step",
+            "q4",
+            "--question",
+            "Merge the PR?",
+            "--rec",
+            "y",
+            at=at,
+        )
+        steps = self.project()["steps"]
+        self.assertEqual([s["id"] for s in steps], ["q1", "q2", "q3", "q4"])
+        self.assertEqual(steps[1]["title"], "Again")
+
+    def test_ask_reword_check_sees_full_question_after_fit_cuts_need(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A", "--note", "n" * 1400)
+        words = ("alpha", "bravo", "charlie", "delta")
+        questions = [((w + " ") * 120)[:594] + "?" for w in words]
+        for n, question in enumerate(questions):
+            argv = ["--project", "proj:a", "--step", "q{}".format(n), "--question", question]
+            self.ask(*argv, "--rec", "r" * 300, at="2026-12-01T10:00:0{}Z".format(n))
+        need = str(self.project()["steps"][0]["need"])
+        self.assertLess(len(need), len(questions[0]))
+        again = ["--step", "q9", "--question", questions[0], "--rec", "y"]
+        done = self.fleet("ask", "--project", "proj:a", *again, *PROOF)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("step q0 asks this already", done.stderr)
+
+    def test_ask_needs_evidence_and_checked(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        base = ["ask", "--project", "proj:a", "--step", "q1", "--question", "Go?", "--rec", "y"]
+        ok = ["--evidence", "https://x/1", "--checked", "opened it"]
+        for argv, why in (
+            (["--checked", "c"], "--evidence"),
+            (["--evidence", "a.py:1"], "--checked"),
+            (ok[:2] + ["--checked", "  "], "--checked is empty"),
+            (ok[2:] + ["--evidence", "trust me"], "is not a URL, a path:line"),
+            (ok[2:] + ["--evidence", ""], "is not a URL, a path:line"),
+            (ok[2:] + ["--evidence", "a.py:1 " + "e" * 300], "over 300 characters"),
+            (ok[:2] + ["--checked", "c" * 301], "over 300 characters"),
+            (ok[2:] + ["--evidence", "a.py:1"] * 6, "at most 5 --evidence"),
+        ):
+            with self.subTest(why=why):
+                done = self.fleet(*base, *argv)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn(why, done.stderr)
+        self.assertEqual(self.project()["steps"], [])
+        self.assertFalse(fl.asks_path().exists())
+        proof = [
+            "--evidence",
+            "src/x.py:535-542 (repo@abc1234)",
+            "--evidence",
+            "make t -> 3 failed",
+        ]
+        self.ok(*base, *proof, "--checked", "read  x.py:535-542:\n keeps only FINAL")
+        step = self.project()["steps"][0]
+        want = (proof[1::2], "read x.py:535-542: keeps only FINAL")
+        self.assertEqual((step["evidence"], step["checked"]), want)
+        row = next(fl.read(fl.asks_path()))
+        self.assertEqual((row["evidence"], row["checked"]), (want[0], step["checked"]))
+
+        edit = ["project", "step", "--project", "proj:a", "--id", "s1", "--title", "T"]
+        self.ok(*edit, "--evidence", "https://ci/7", "--checked", "re-ran it, green")
+        self.assertEqual(self.fleet(*edit, "--evidence", "nothing").returncode, 2)
+        s1 = self.project()["steps"][1]
+        self.assertEqual((s1["evidence"], s1["checked"]), (["https://ci/7"], "re-ran it, green"))
+
+    def test_fit_cuts_evidence_entries_but_keeps_them(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        cli.main(["project", "set", "--id", "proj:a", "--title", "A"])
+        proof = ["--evidence", "a.py:1 " + "語" * 290] * 5 + ["--checked", "c" * 300]
+        for n in range(4):
+            argv = ["project", "step", "--project", "proj:a", "--id", "s{}".format(n)]
+            cli.main(argv + ["--title", "T"] + proof)
+        line = fl.projects_path().read_bytes().splitlines()[-1]
+        self.assertLess(len(line) + 1, fl.MAX_LINE)
+        steps = json.loads(line)["steps"]
+        self.assertEqual([len(s["evidence"]) for s in steps], [5] * 4)
+        self.assertLess(len(steps[0]["evidence"][0]), 297)
+
+    def test_metrics_count_live_and_archived_lines_once(self) -> None:
+        base = fl.fleet_dir()
+        d1, d2 = "2026-12-01T", "2026-12-02T"
+
+        def put(path: Path, *rows: fl.Row) -> None:
+            for row in rows:
+                fl.append(path, row)
+
+        def proj(at: str, steps: List[fl.Row], status: str = "active") -> fl.Row:
+            rec = {"id": "proj:a", "at": at, "status": status, "status_at": at, "items": ["i1"]}
+            return dict(rec, steps=steps)
+
+        def step(sid: str, state: str, at: str, **more: str) -> fl.Row:
+            return dict(
+                {"id": sid, "state": state, "at": at, "kind": "work", "session": ""}, **more
+            )
+
+        ask = step("q1", "ask", d1 + "10:00:00Z", kind="ask", waiting_on="user")
+        s1 = step("s1", "busy", d1 + "10:00:00Z", session="x1")
+        done = [
+            step("s1", "done", d1 + "12:00:00Z", session="x2"),
+            step("q1", "done", d1 + "12:00:00Z", kind="ask"),
+        ]
+        snaps = [
+            proj(d1 + "10:00:00Z", [s1, ask]),
+            proj(d1 + "11:00:00Z", [dict(s1, session="x2"), ask]),
+            proj(d1 + "12:00:00Z", done),
+        ]
+        later = [
+            step("s2", "done", d2 + "08:00:00Z", session="y1"),
+            step("s3", "todo", d2 + "08:00:00Z", waiting_on="lead"),
+        ]
+        archived = "archive/{}/hosta.jsonl.20261201T230000Z"
+        put(base / archived.format("projects"), *snaps)
+        put(fl.projects_path(), snaps[-1], proj(d2 + "08:00:00Z", done + later, status="done"))
+        put(base / archived.format("inbox"), {"id": "i1", "at": d1 + "09:00:00Z"})
+        put(fl.inbox_path(), {"id": "i1", "state": "dispatched", "at": d1 + "09:30:00Z"})
+        asked = {"id": "proj:a#q1@x", "at": d1 + "10:00:00Z", "project": "proj:a"}
+        put(base / archived.format("asks"), asked)
+        put(fl.asks_path(), asked)
+        put(base / "asks/hostb.jsonl", {"id": "proj:b#q1@x", "at": d2 + "07:00:00Z"})
+        put(
+            fl.outbox_path(),
+            {"id": "w1", "state": "busy", "need": "DONE: shipped", "at": d1 + "12:00:00Z"},
+            {"id": "w1", "state": "gone", "need": "", "at": d1 + "13:00:00Z"},
+            {"id": "w2", "state": "busy", "need": "working", "at": d2 + "08:00:00Z"},
+            {"id": "w2", "state": "gone", "need": "working", "at": d2 + "09:00:00Z"},
+        )
+        days = json.loads(self.fleet("metrics", "--json").stdout)
+        keys = ["asks_opened", "asks_answered", "ask_answer_minutes_median", "steps_done"]
+        keys += ["steps_redispatched", "first_pass_rate", "lead_time_minutes_median"]
+        keys += ["open_steps_by_waiting_on", "gone_unmarked"]
+        self.assertEqual(
+            [[d["day"]] + [d[k] for k in keys] for d in days],
+            [
+                ["2026-12-01", 1, 1, 120.0, 2, 1, 0.5, None, {}, 0],
+                ["2026-12-02", 1, 0, None, 1, 0, 1.0, 1380.0, {"lead": 1}, 1],
+            ],
+        )
+        since = json.loads(self.fleet("metrics", "--json", "--since", "2026-12-02").stdout)
+        self.assertEqual(since, days[1:])
+        table = self.fleet("metrics").stdout.splitlines()
+        self.assertEqual(table[0].split()[:2], ["day", "asked"])
+        self.assertEqual(
+            table[2].split(),
+            ["2026-12-02", "1", "0", "-", "1", "0", "1.0", "1380.0", "lead:1", "1"],
+        )
+
+    def test_page_escapes_values_and_links_only_http(self) -> None:
+        title = ["--title", "<script>alert(1)</script>", "--folder", "Fleet/Web"]
+        self.ok("project", "set", "--id", "proj:a", *title, "--tag", 'person/"x"')
+        link = ["project", "link", "--project", "proj:a", "--kind", "pr", "--url"]
+        self.ok(*link, "javascript:alert(1)")
+        self.ok(*link, "https://ok/1?a=1&b=2")
+        step = ["project", "step", "--project", "proj:a", "--id", "s1", "--title", "T"]
+        self.ok(*step, "--need", 'say "hi" & <b>')
+        ask = ["ask", "--project", "proj:a", "--step", "q1", "--question", "Go?", *PROOF]
+        self.ok(*ask, "--rec", "<i>yes</i>", "--link", "JaVaScript:x")
+        bound = {"FLEET_PROJECT": "proj:a", "FLEET_STEP": "s1"}
+        done = self.fleet("row", "--id", "w1", "--state", "busy", "--need", "on s1", env=bound)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.ok("row", "--id", "w2", "--state", "ask", "--need", "lost", "--folder", "/w/other")
+        out = self.root / "site" / "index.html"
+        out.parent.mkdir()
+        self.ok("page", "--out", str(out))
+        page = out.read_text(encoding="utf-8")
+        self.assertEqual([p.name for p in out.parent.iterdir()], ["index.html"])
+        for text in ("<script", "<b>", "<i>", 'href="javascript', "src="):
+            self.assertNotIn(text, page.lower())
+        for text in (
+            "&lt;script&gt;alert(1)&lt;/script&gt;",
+            "<td>javascript:alert(1)</td>",
+            "<td>JaVaScript:x</td>",
+            '<a href="https://ok/1?a=1&amp;b=2">',
+            "say &quot;hi&quot; &amp; &lt;b&gt;",
+            "person/&quot;x&quot;",
+            "<h2>Fleet/Web</h2>",
+            "&lt;i&gt;yes&lt;/i&gt;",
+        ):
+            self.assertIn(text, page)
+        self.assertRegex(page, r"generated \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \(UTC\)")
+        mine, other = page.split("<h2>Other sessions</h2>")
+        self.assertIn("on s1", mine)
+        self.assertIn("/w/other", other.split("<h2>Last asks</h2>")[0])
+        self.assertNotIn("on s1", other)
+
+    def test_page_shows_lead_crew_and_step_proof(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A", "--owner", "plead:ana")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        go = ["dispatch", "--item", "i", "--folder", str(self.root), "--text", "go", "--name"]
+        done = self.fleet(*go, "yarrow", "--project", "proj:a", "--step", "s1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        bound = {"FLEET_PROJECT": "proj:a"}
+        for rid, state in (("w1", "busy"), ("w2", "gone")):
+            row = ["row", "--id", rid, "--state", state, "--link", "tmux:{}:1".format(rid)]
+            self.assertEqual(self.fleet(*row, env=bound).returncode, 0)
+        ask = ["ask", "--project", "proj:a", "--step", "q1", "--question", "Go?", "--rec", "y"]
+        self.ok(*ask, "--evidence", "https://x/1", "--evidence", "a.py:3", "--checked", "read it")
+        out = self.root / "index.html"
+        self.ok("page", "--out", str(out))
+        page = out.read_text(encoding="utf-8")
+        for text in (
+            "<p class=meta>Lead: ana · Crew: 2 (w1, yarrow)</p>",
+            "<td>s1</td><td>yarrow</td>",
+            '<td><a href="https://x/1">https://x/1</a><br>a.py:3</td><td>read it</td>',
+            "<td>w1</td><td>system</td>",
+        ):
+            self.assertIn(text, page)
+        self.assertNotIn(done.stdout.strip(), page)
+
+    def icon(self, name: str, body: str = '<path d="M8 21h8"/>') -> str:
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{}</svg>'.format(body)
+        folder = self.root / "icons"
+        folder.mkdir(exist_ok=True)
+        (folder / (name + ".svg")).write_text(svg + "\n", encoding="utf-8")
+        return "<span class=ic aria-hidden=true>{}</span>".format(svg)
+
+    def test_page_puts_a_safe_icon_before_the_lead_and_crew_names(self) -> None:
+        ana, fern, owl = self.icon("ana"), self.icon("fern"), self.icon("owl")
+        self.icon("w1", '<path d="M8 21h8" onload="x()"/>')
+        self.ok("project", "set", "--id", "proj:a", "--title", "A", "--owner", "plead:ana")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        go = ["dispatch", "--item", "i", "--folder", str(self.root), "--text", "go", "--name"]
+        done = self.fleet(*go, "fern", "--project", "proj:a", "--step", "s1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        bound = {"FLEET_PROJECT": "proj:a"}
+        for rid, link in (("w1", "tmux:w1:1"), ("w3", "tmux:fam-owl:1")):
+            row = ["row", "--id", rid, "--state", "busy", "--link", link]
+            self.assertEqual(self.fleet(*row, env=bound).returncode, 0)
+        out = self.root / "index.html"
+        self.ok("page", "--out", str(out))
+        page = out.read_text(encoding="utf-8")
+        line = "<p class=meta>Lead: {}ana · Crew: 3 ({}fam-owl, {}fern, w1)</p>"
+        self.assertIn(line.format(ana, owl, fern), page)
+        self.assertIn("<td>s1</td><td>{}fern</td>".format(fern), page)
+        self.assertIn("<td>w1</td>", page)
+        self.assertNotIn("onload", page)
+
+    def test_icon_html_skips_unsafe_files_and_bad_names(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        for i, body in enumerate(
+            (
+                "<script>x()</script>",
+                '<image href="a.png"/>',
+                '<a xlink:href="javascript:x()"><path d="M1 1h1"/></a>',
+                '<path d="M1 1h1" ONCLICK = "x()"/>',
+                "<foreignObject><div>x</div></foreignObject>",
+                "<style>body{display:none}</style>",
+                '<path style="fill:url(https://x/1)" d="M1 1h1"/>',
+                "<!-- x --><path d='M1 1h1'/>",
+                "<path d='M1 1h1'>",
+            )
+        ):
+            self.icon("bad{}".format(i), body)
+            with self.subTest(body=body):
+                self.assertEqual(cli.icon_html("bad{}".format(i)), "")
+        (self.root / "icons" / "plain.svg").write_text("<svg><path d='M1 1h1'/></svg>")
+        self.assertEqual(cli.icon_html("plain"), "")
+        owl = self.icon("owl")
+        self.assertEqual(cli.icon_html("fam-owl"), owl)
+        self.assertEqual(cli.icon_html("fam-bad0"), "")
+        whole = self.icon("fam-owl", '<circle cx="1" cy="1" r="1"/>')
+        self.assertEqual(cli.icon_html("fam-owl"), whole)
+        self.assertEqual(cli.icon_html("../icons/owl"), "")
+        self.assertEqual(cli.icon_html(""), "")
+
+
+class FakeAdapter:
+    def __init__(self, ofs: Any) -> None:
+        self.ofs = ofs
+        self.tasks: Dict[str, Obj] = {}
+        self.projects: Dict[str, Obj] = {}
+        self.errors: List[str] = []
+
+    def find(self, kind: str, key: str) -> Optional[Obj]:
+        pool = self.projects if kind == "project" else self.tasks
+        same = [o for o in pool.values() if self.ofs.note_key(o.note) == key]
+        return next((o for o in same if not o.completed), same[0] if same else None)
+
+    def list_tasks(self) -> List[Any]:
+        keyed = {self.ofs.note_key(p.note): p for p in self.projects.values()}
+        keyed.pop("", None)
+        out = []
+        for o in list(self.projects.values()) + list(self.tasks.values()):
+            if o.kind == "project" and not self.ofs.note_key(o.note):
+                continue
+            owner = keyed.get(o.project) if o.kind == "task" else None
+            out.append(
+                self.ofs.OFTask(
+                    id=o.id,
+                    name=o.name,
+                    note=o.note,
+                    completed=o.completed,
+                    done_at=o.done_at,
+                    flagged=o.flagged,
+                    tags=[t.split("/")[-1] for t in o.tags],
+                    project=owner.name if owner else o.project,
+                    project_key=o.project if owner else "",
+                    kind=o.kind,
+                )
+            )
+        return out
+
+    def agents(self) -> None:
+        if not any(p.name == self.ofs.PROJECT for p in self.projects.values()):
+            self.projects["p0"] = Obj("p0", self.ofs.PROJECT, kind="project", project="Fleet")
+
+    def upsert(self, specs: List[Any]) -> List[str]:
+        failed = len(self.errors)
+        for s in specs:
+            o = self.find(s.kind, s.key)
+            if s.kind == "project":
+                if o is None:
+                    o = Obj("p{}".format(len(self.projects) + 1), s.name, kind="project")
+                    self.projects[o.id] = o
+                o.project, o.status = s.folder, s.status
+            else:
+                if o is not None and o.completed and s.status == "active":
+                    o.status, o.done_at, o.note = "active", "", s.note
+                if o is None:
+                    if s.project == self.ofs.PROJECT:
+                        self.agents()
+                    elif s.project and self.find("project", s.project) is None:
+                        self.errors.append(s.key)
+                        continue
+                    o = Obj("t{}".format(len(self.tasks) + 1), s.name, project=s.project)
+                    self.tasks[o.id] = o
+            cut = re.search(r"^[ \t]*answer:", o.note, re.M)
+            at = cut.start() if cut else 0
+            kept = o.note[at:] if at else ""
+            o.note = s.note + "\n" + kept if kept else s.note
+            o.name, o.flagged, o.tags = s.name, s.flagged, list(s.tags)
+            o.due = o.due if s.due is None else s.due
+            o.defer = o.defer if s.defer is None else s.defer
+            if s.kind == "task" and s.status in ("done", "dropped") and not o.completed:
+                o.status, o.done_at = s.status, fl.now()
+        return self.errors[failed:]
+
+    def complete(self, of_id: str) -> None:
+        self.tick(self.tasks[of_id], fl.now())
+
+    def tick(self, task: Obj, at: str, status: str = "done") -> None:
+        task.status, task.done_at = status, at
+
+
+class OfSyncTest(FleetCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.ofs = load_of_sync()
+        self.of = FakeAdapter(self.ofs)
+        self.state = self.root / "state" / "of-sync.json"
+
+    def sync(self) -> List[fl.Row]:
+        self.ofs.sync(self.of, self.state)
+        return list(fl.read(fl.fleet_dir() / "inbox" / "mac.jsonl"))
+
+    def task(self, key: str) -> Obj:
+        return next(t for t in self.of.tasks.values() if self.ofs.note_key(t.note) == key)
+
+    def test_rows_become_agent_tasks(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "busy", "folder": "/w/alpha", "need": "build"})
+        fl.append(out, {"id": "b", "state": "ask", "folder": "/w/beta", "need": "pick one"})
+        fl.append(out, {"id": "c", "state": "gone", "folder": "/w/gamma", "need": ""})
+        self.assertEqual(self.sync(), [])
+        a, b = self.task("a"), self.task("b")
+        self.assertEqual(
+            (a.name, a.tags, a.flagged, a.project),
+            ("[busy] alpha build", ["fleet-busy"], False, "Agents"),
+        )
+        self.assertEqual(
+            [(p.name, p.project) for p in self.of.projects.values()], [("Agents", "Fleet")]
+        )
+        self.assertEqual((b.name, b.tags, b.flagged), ("[ask] beta pick one", ["fleet-ask"], True))
+        self.assertEqual(len(self.of.tasks), 2)
+        fl.append(out, {"id": "a", "state": "gone", "folder": "/w/alpha", "need": ""})
+        self.sync()
+        self.assertTrue(a.completed)
+        self.assertEqual(self.sync(), [])
+        self.assertEqual(len(self.of.tasks), 2)
+
+    def test_read_back_emits_each_event_once(self) -> None:
+        fl.append(fl.outbox_path(), {"id": "a", "state": "ask", "folder": "/w/a", "need": "?"})
+        fl.append(fl.outbox_path(), {"id": "b", "state": "busy", "folder": "/w/b", "need": ""})
+        fl.append(fl.inbox_path(), {"id": "slack:C:1", "state": "new", "text": "triage me\nbody"})
+        fl.append(fl.inbox_path(), {"id": "slack:C:2", "state": "dispatched", "text": "skip"})
+        self.sync()
+        lead = self.task("slack:C:1")
+        self.assertEqual((lead.name, lead.project, lead.tags), ("triage me", "", []))
+        self.assertEqual(len(self.of.tasks), 3)
+
+        self.task("a").note += "\nanswer: use the second"
+        self.of.tick(self.task("b"), "2026-01-01T00:00:00Z")
+        self.of.tasks["u1"] = Obj("u1", "Write the report", note="by Friday", tags=["agent"])
+        first = self.sync()
+        self.assertEqual(
+            sorted((i["id"], i["kind"], i["row"], i["text"]) for i in first),
+            [
+                ("answer:a:1", "answer", "a", "use the second"),
+                ("of:t2:2026-01-01T00:00:00Z", "complete", "b", "[busy] b"),
+                ("of:u1", "task", "", "Write the report\nby Friday"),
+            ],
+        )
+        self.assertTrue(all(i["source"] == "omnifocus" and i["state"] == "new" for i in first))
+        self.assertEqual(self.sync(), first)
+        self.assertEqual(len(self.of.tasks), 4)
+
+        self.task("a").note = "fleet:a\nanswer:\nactually the first"
+        seen = len(first)
+        self.assertEqual([i["id"] for i in self.sync()][seen:], ["answer:a:2"])
+
+    def test_failed_run_keeps_closed_and_emits_no_false_complete(self) -> None:
+        fl.append(fl.outbox_path(), {"id": "a", "state": "busy", "folder": "/w/a", "need": ""})
+        self.sync()
+        fl.append(fl.outbox_path(), {"id": "a", "state": "gone", "folder": "/w/a", "need": ""})
+        fl.append(fl.outbox_path(), {"id": "b", "state": "busy", "folder": "/w/b", "need": ""})
+        tick = self.of.complete
+
+        def tick_then_time_out(of_id: str) -> None:
+            tick(of_id)
+            raise RuntimeError("osascript complete timed out after 30 s")
+
+        with mock.patch.object(self.of, "complete", tick_then_time_out):
+            with self.assertRaises(RuntimeError):
+                self.sync()
+        self.assertEqual(self.sync(), [])
+
+    def test_lead_item_leaving_new_completes_its_task_silently(self) -> None:
+        fl.append(fl.inbox_path(), {"id": "slack:C:1", "state": "new", "text": "triage me"})
+        self.sync()
+        fl.append(fl.inbox_path(), {"id": "slack:C:1", "state": "dispatched", "text": ""})
+        self.assertEqual(self.sync(), [])
+        self.assertTrue(self.task("slack:C:1").completed)
+        self.assertEqual(self.sync(), [])
+
+    def test_state_drops_gone_keys_and_never_reemits(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "ask", "need": "?", "at": "2026-01-01T00:00:00Z"})
+        self.sync()
+        self.task("a").note += "\nanswer: yes"
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-02T00:00:00Z")
+        sent = self.sync()
+        self.assertEqual([i["kind"] for i in sent], ["answer", "complete"])
+        kept = {"answers": {"a": ["yes"]}, "closed": {"a": "2026-01-01T00:00:00Z"}}
+        self.assertEqual(json.loads(self.state.read_text()), kept)
+        self.state.write_text(json.dumps(dict(kept, sent=["x"], answers={"a": ["yes"], "old": []})))
+        self.assertEqual(self.sync(), sent)
+        self.assertEqual(json.loads(self.state.read_text()), kept)
+
+        out.write_text("")
+        self.assertEqual(self.sync(), sent)
+        self.assertEqual(json.loads(self.state.read_text()), {"answers": {}, "closed": {}})
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2026-01-03T00:00:00Z"})
+        self.assertEqual(self.sync(), sent)
+        fl.append(out, {"id": "a", "state": "ask", "need": "", "at": "2026-01-04T00:00:00Z"})
+        self.assertEqual(self.sync(), sent)
+        self.assertFalse(self.task("a").completed)
+
+    def test_active_again_reopens_completed_task_once(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2026-01-01T00:00:00Z"})
+        self.sync()
+        fl.append(out, {"id": "a", "state": "gone", "need": "", "at": "2026-01-01T00:00:01Z"})
+        self.sync()
+        self.assertTrue(self.task("a").completed)
+        fl.append(out, {"id": "a", "state": "busy", "need": "go", "at": "2999-01-01T00:00:00Z"})
+        for _ in range(2):
+            self.assertEqual(self.sync(), [])
+        task = self.task("a")
+        self.assertEqual((task.id, task.completed, task.name), ("t1", False, "[busy] go"))
+        self.assertEqual(len(self.of.tasks), 1)
+
+        self.of.tick(task, "2999-01-01T00:00:05Z")
+        first = self.sync()
+        self.assertEqual(
+            [(i["id"], i["kind"]) for i in first], [("of:t1:2999-01-01T00:00:05Z", "complete")]
+        )
+        for rstate in ("done", "wait"):
+            fl.append(out, {"id": "a", "state": rstate, "need": "", "at": "2999-01-01T00:00:09Z"})
+            self.assertEqual(self.sync(), first)
+            self.assertTrue(task.completed)
+        fl.append(out, {"id": "a", "state": "ask", "need": "", "at": "2999-01-01T00:00:20Z"})
+        self.sync()
+        self.assertFalse(task.completed)
+        self.of.tick(task, "2999-01-01T00:00:30Z")
+        seen = len(first)
+        self.assertEqual([i["id"] for i in self.sync()][seen:], ["of:t1:2999-01-01T00:00:30Z"])
+        self.assertEqual(len(self.of.tasks), 1)
+
+    def test_failed_reopen_keeps_the_baseline(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2026-01-01T00:00:00Z"})
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-01T00:00:05Z", "dropped")
+        first = self.sync()
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2999-01-01T00:00:00Z"})
+        with mock.patch.object(self.of, "upsert", return_value=["a"]):
+            self.assertEqual(self.sync(), first)
+        self.assertEqual(self.sync(), first)
+        self.assertEqual(self.task("a").status, "active")
+
+    def test_raised_reopen_keeps_the_baseline(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2026-01-01T00:00:00Z"})
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-01T00:00:05Z")
+        first = self.sync()
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2999-01-01T00:00:00Z"})
+        late = RuntimeError("osascript upsert timed out after 30 s")
+        with mock.patch.object(self.of, "upsert", side_effect=late):
+            with self.assertRaises(RuntimeError):
+                self.sync()
+        self.assertEqual(self.sync(), first)
+        self.assertFalse(self.task("a").completed)
+
+    def test_tasks_closed_with_their_project_send_only_the_project_tick(self) -> None:
+        for pid in ("proj:a", "proj:b"):
+            self.cli("project", "set", "--id", pid, "--title", pid)
+            self.cli("project", "step", "--project", pid, "--id", "s1", "--title", "S1")
+        fl.append(fl.outbox_path(), {"id": "w1", "state": "busy", "project": "proj:a"})
+        self.sync()
+        self.cli("project", "set", "--id", "proj:b", "--status", "dropped")
+        self.sync()
+        proj = self.of.find("project", "proj:a")
+        assert proj is not None
+        # OmniFocus may stamp the open tasks when their project closes.
+        for obj in [proj] + list(self.of.tasks.values()):
+            if not obj.completed:
+                self.of.tick(obj, "2026-12-09T00:00:00Z")
+        sent = self.sync()
+        self.assertEqual([(i["kind"], i["row"]) for i in sent], [("complete", "proj:a")])
+        self.assertEqual(self.sync(), sent)
+
+    def test_tick_counts_when_the_row_moved_or_the_mac_clock_is_behind(self) -> None:
+        out = fl.outbox_path()
+        fl.append(out, {"id": "a", "state": "ask", "need": "", "at": "2026-01-01T00:00:05Z"})
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-01T00:00:03Z")
+        fl.append(out, {"id": "a", "state": "busy", "need": "", "at": "2026-01-01T00:00:30Z"})
+        self.assertEqual([i["kind"] for i in self.sync()], ["complete"])
+        self.assertTrue(self.task("a").completed)
+
+    def test_ticks_made_under_the_old_state_file_are_not_sent_again(self) -> None:
+        fl.append(fl.outbox_path(), {"id": "a", "state": "ask", "need": ""})
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-01T00:00:03Z")
+        self.state.write_text(json.dumps({"sent": ["of:t1"], "closed": {}}))
+        self.assertEqual(self.sync(), [])
+        self.assertNotIn("legacy", json.loads(self.state.read_text()))
+
+    def test_the_first_state_format_with_a_closed_list_loads(self) -> None:
+        fl.append(fl.outbox_path(), {"id": "a", "state": "ask", "need": ""})
+        self.sync()
+        self.of.tick(self.task("a"), "2026-01-01T00:00:03Z")
+        old = {"answers": {}, "closed": ["a", "gone"], "sent": ["of:t1"]}
+        self.state.write_text(json.dumps(old))
+        self.assertEqual(self.sync(), [])
+        self.assertEqual(list(json.loads(self.state.read_text())["closed"]), ["a"])
+
+    def test_osascript_timeout_is_logged_error(self) -> None:
+        late = subprocess.TimeoutExpired(["osascript"], 30)
+        err = io.StringIO()
+        with mock.patch.object(
+            self.ofs.subprocess, "run", side_effect=late
+        ) as run, mock.patch.object(
+            Path, "home", return_value=self.root
+        ), contextlib.redirect_stderr(
+            err
+        ):
+            self.assertEqual(self.ofs.main(), 1)
+        self.assertEqual(run.call_args[1]["timeout"], 30)
+        self.assertIn("osascript list timed out after 30 s", err.getvalue())
+
+    def cli(self, *argv: str, at: Optional[str] = None) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        with mock.patch.object(fl, "now", return_value=at or fl.now()):
+            self.assertEqual(cli.main(list(argv)), 0)
+
+    def step(self, sid: str, *argv: str, at: Optional[str] = None) -> None:
+        self.cli("project", "step", "--project", "proj:a", "--id", sid, *argv, at=at)
+
+    def test_projects_steps_and_bound_rows_land_in_their_project(self) -> None:
+        self.cli(
+            *["project", "set", "--id", "proj:a", "--title", "Ship X", "--folder", "Fleet/Reviews"]
+            + ["--tag", "person/alice", "--tag", "kind/review", "--flagged", "--status", "hold"]
+            + ["--due", "2026-12-10", "--defer", "2026-12-01", "--note", "two of three"]
+        )
+        self.step("s1", "--title", "Review", "--tag", "person/bob", "--due", "2026-12-11")
+        self.step("s1", "--state", "busy", "--need", "reading")
+        self.step("s2", "--title", "Post reply", "--state", "ask", "--need", "ok to post?")
+        self.step("s3", "--title", "Old", "--state", "done")
+        out = fl.outbox_path()
+        fl.append(out, {"id": "w1", "state": "busy", "agent": "claude", "need": "build"})
+        fl.append(out, {"id": "w1", "state": "busy", "agent": "claude", "project": "proj:a"})
+        fl.append(out, {"id": "w2", "state": "ask", "folder": "/w/beta", "project": ""})
+        fl.append(out, {"id": "w3", "state": "busy", "folder": "/w/c", "project": "proj:zz"})
+        self.assertEqual(self.sync(), [])
+
+        proj = self.of.find("project", "proj:a")
+        assert proj is not None
+        self.assertEqual(
+            (proj.name, proj.project, proj.status, proj.tags, proj.flagged, proj.due, proj.defer),
+            (
+                "Ship X",
+                "Fleet/Reviews",
+                "hold",
+                ["person/alice", "kind/review", "phase/build", "owner/lead"],
+                True,
+                "2026-12-10",
+                "2026-12-01",
+            ),
+        )
+        self.assertEqual(proj.note, "fleet:proj:a\nLead: lead · Crew: 1 (w1)\ntwo of three")
+        s1, s2 = self.task("proj:a#s1"), self.task("proj:a#s2")
+        self.assertEqual(
+            (s1.name, s1.project, s1.tags, s1.flagged, s1.due, s1.note),
+            (
+                "Review",
+                "proj:a",
+                ["person/bob", "kind/work", "fleet-busy"],
+                False,
+                "2026-12-11",
+                "fleet:proj:a#s1\nreading",
+            ),
+        )
+        self.assertEqual(
+            (s2.tags, s2.flagged, s2.status), (["kind/work", "fleet-ask"], True, "active")
+        )
+        self.assertIsNone(self.of.find("task", "proj:a#s3"))
+        where = {k: (self.task(k).name, self.task(k).project) for k in ("w1", "w2", "w3")}
+        self.assertEqual(
+            where,
+            {
+                "w1": ("[busy] claude", "proj:a"),
+                "w2": ("[ask] beta", "Agents"),
+                "w3": ("[busy] c", "Agents"),
+            },
+        )
+
+        self.step("s1", "--state", "done")
+        self.step("s2", "--state", "dropped")
+        self.cli("project", "set", "--id", "proj:a", "--status", "done")
+        for _ in range(2):
+            self.assertEqual(self.sync(), [])
+        self.assertEqual((s1.status, s2.status, proj.status), ("done", "dropped", "done"))
+        self.assertEqual(json.loads(self.state.read_text())["closed"]["proj:a#s1"], "")
+
+    def test_done_projects_and_steps_get_a_check_mark_once(self) -> None:
+        self.cli("project", "set", "--id", "proj:a", "--title", "Ship X")
+        for sid, title in (("s1", "Review"), ("s2", "Post"), ("s3", "Ticked")):
+            self.step(sid, "--title", title, "--state", "busy")
+        self.sync()
+        proj, s1, s2, s3 = (self.of.find("project", "proj:a"),) + tuple(
+            self.task("proj:a#" + s) for s in ("s1", "s2", "s3")
+        )
+        assert proj is not None
+        self.step("s1", "--state", "done")
+        self.step("s2", "--state", "dropped")
+        self.of.tick(s3, "2026-01-01T00:00:01Z")
+        self.sync()
+        self.of.tick(proj, "2026-01-01T00:00:02Z")
+        first = self.sync()
+        self.assertEqual(
+            sorted((i["kind"], i["row"]) for i in first),
+            [("complete", "proj:a"), ("complete", "proj:a#s3")],
+        )
+        self.assertEqual((s1.name, s1.status), ("\u2705 Review", "done"))
+        self.assertEqual((s2.name, s2.status), ("Post", "dropped"))
+        self.assertEqual((proj.name, s3.name), ("Ship X", "Ticked"))
+
+        self.step("s3", "--state", "done")
+        self.cli("project", "set", "--id", "proj:a", "--status", "done")
+        with mock.patch.object(self.of, "upsert", wraps=self.of.upsert) as up:
+            self.assertEqual(self.sync(), first)
+            self.assertEqual(sorted(s.key for s in up.call_args[0][0]), ["proj:a", "proj:a#s3"])
+            self.assertEqual(self.sync(), first)
+            self.assertEqual(up.call_count, 1)
+        self.assertEqual((proj.name, proj.status), ("\u2705 Ship X", "done"))
+        self.assertEqual(
+            (s3.name, s3.status, s3.done_at), ("\u2705 Ticked", "done", "2026-01-01T00:00:01Z")
+        )
+
+        self.cli(
+            "project", "set", "--id", "proj:a", "--status", "active", at="2999-01-01T00:00:00Z"
+        )
+        self.step("s1", "--state", "todo", at="2999-01-01T00:00:00Z")
+        self.assertEqual(self.sync(), first)
+        self.assertEqual((proj.name, proj.status), ("Ship X", "active"))
+        self.assertEqual((s1.name, s1.status), ("Review", "active"))
+
+    def test_read_back_of_steps_projects_and_user_tasks(self) -> None:
+        self.cli("project", "set", "--id", "proj:a", "--title", "A")
+        self.cli("project", "set", "--id", "proj:b", "--title", "B")
+        self.step("s1", "--title", "One", "--state", "busy")
+        self.step("s2", "--title", "Two")
+        self.sync()
+        pb = self.of.find("project", "proj:b")
+        assert pb is not None
+        self.of.tick(self.task("proj:a#s1"), "2026-01-01T00:00:01Z")
+        self.of.tick(pb, "2026-01-01T00:00:02Z", "dropped")
+        self.task("proj:a#s2").note += "\nanswer: plan B"
+        self.of.tasks["u1"] = Obj("u1", "Also docs", note="see wiki", project="proj:a")
+        self.of.tasks["u2"] = Obj("u2", "Tagged", project="proj:a", tags=["agent"])
+        self.of.tasks["u3"] = Obj("u3", "Done", project="proj:a", status="done")
+        first = self.sync()
+        self.assertEqual(
+            sorted((i["id"], i["kind"], i["row"], i["folder"], i["text"]) for i in first),
+            [
+                ("answer:proj:a#s2:1", "answer", "proj:a#s2", "", "plan B"),
+                ("of:p1:2026-01-01T00:00:02Z", "complete", "proj:b", "", "B"),
+                ("of:t1:2026-01-01T00:00:01Z", "complete", "proj:a#s1", "", "One"),
+                ("of:u1", "task", "proj:a", "", "Also docs\nsee wiki"),
+                ("of:u2", "task", "proj:a", "", "Tagged"),
+            ],
+        )
+        self.assertEqual(self.task("proj:a#s2").note, "fleet:proj:a#s2\nanswer: plan B")
+        self.assertEqual(self.sync(), first)
+
+        self.cli(
+            "project", "set", "--id", "proj:b", "--note", "progress", at="2999-01-01T00:00:00Z"
+        )
+        self.step("s1", "--need", "still going", at="2999-01-01T00:00:00Z")
+        self.assertEqual(self.sync(), first)
+        self.assertEqual((pb.status, self.task("proj:a#s1").status), ("dropped", "done"))
+
+        self.cli("project", "set", "--id", "proj:b", "--status", "hold", at="2999-01-01T00:00:01Z")
+        self.step("s1", "--state", "todo", at="2999-01-01T00:00:01Z")
+        self.assertEqual(self.sync(), first)
+        self.assertEqual((pb.status, self.task("proj:a#s1").status), ("hold", "active"))
+        self.assertEqual(len(self.of.tasks), 5)
+
+    def test_phase_owner_kind_tags_and_link_lines(self) -> None:
+        self.cli(
+            *["project", "set", "--id", "proj:a", "--title", "A", "--note", "half"]
+            + ["--tag", "person/alice", "--tag", "phase/old", "--tag", "owner/x"]
+        )
+        self.cli("project", "link", "--project", "proj:a", "--url", "https://r/1", "--kind", "cr")
+        link = ["project", "link", "--project", "proj:a", "--url", "https://p/2"]
+        self.cli(*link, "--kind", "pipeline", "--state", "Prod")
+        self.step("s1", "--title", "Fix", "--kind", "feedback", "--tag", "kind/feedback")
+        self.sync()
+        proj = self.of.find("project", "proj:a")
+        assert proj is not None
+        self.assertEqual(proj.tags, ["person/alice", "phase/build", "owner/lead"])
+        want = "fleet:proj:a\nLead: lead · Crew: 0\nhalf\ncr https://r/1\npipeline Prod https://p/2"
+        self.assertEqual(proj.note, want)
+        self.assertEqual(self.task("proj:a#s1").tags, ["kind/feedback", "fleet-todo"])
+        self.cli("project", "set", "--id", "proj:a", "--phase", "review", "--owner", "plead:ana")
+        proj.note += "\nanswer: ship it"
+        self.assertEqual([(i["kind"], i["text"]) for i in self.sync()], [("answer", "ship it")])
+        self.assertEqual(proj.tags, ["person/alice", "phase/review", "owner/ana"])
+        self.assertTrue(proj.note.endswith("pipeline Prod https://p/2\nanswer: ship it"))
+
+    def test_step_note_carries_rec_and_waiting_on_above_the_answer(self) -> None:
+        self.cli("project", "set", "--id", "proj:a", "--title", "A")
+        self.step(
+            *["s1", "--title", "Merge?", "--need", "ok to merge?", "--rec", "answer: yes\nnow"]
+            + ["--waiting-on", "user"]
+        )
+        self.assertEqual(self.sync(), [])
+        task = self.task("proj:a#s1")
+        want = "fleet:proj:a#s1\nok to merge?\nrec: answer: yes now\nwaiting on: user"
+        self.assertEqual(task.note, want)
+        task.note += "\nanswer: merge it"
+        self.assertEqual([(i["kind"], i["text"]) for i in self.sync()], [("answer", "merge it")])
+        self.step("s1", "--waiting-on", "lead")
+        self.sync()
+        self.assertEqual(task.note, want.replace("user", "lead") + "\nanswer: merge it")
+
+    def test_ask_note_carries_proof_and_rows_use_crew_names(self) -> None:
+        self.cli("project", "set", "--id", "proj:a", "--title", "A", "--owner", "plead:ana")
+        self.cli(
+            "ask", "--project", "proj:a", "--step", "q1", "--question", "Go?", "--rec", "y", *PROOF
+        )
+        link = {"state": "busy", "project": "proj:a", "agent": "claude", "link": "tmux:thyme:1"}
+        fl.append(fl.outbox_path(), dict(link, id="w1"))
+        self.assertEqual(self.sync(), [])
+        proj, task = self.of.find("project", "proj:a"), self.task("proj:a#q1")
+        assert proj is not None
+        self.assertEqual(proj.note, "fleet:proj:a\nLead: ana · Crew: 1 (thyme)")
+        self.assertEqual(self.task("w1").name, "[busy] thyme")
+        want = "fleet:proj:a#q1\nGo?\nrec: y\nevidence: a.py:1\nchecked: read a.py:1, it drops X"
+        self.assertEqual(task.note, want + "\nwaiting on: user")
+        task.note += "\nanswer: plan B"
+        self.assertEqual([(i["kind"], i["text"]) for i in self.sync()], [("answer", "plan B")])
+        self.assertTrue(task.note.endswith("waiting on: user\nanswer: plan B"))
+
+    def test_osascript_adapter_batches_and_logs_item_errors(self) -> None:
+        replies = [
+            json.dumps({"tasks": [{"id": "x", "name": "n", "kind": "project"}], "errors": ["e1"]}),
+            json.dumps({"errors": ["proj:a#s1: no OmniFocus project"], "failed": ["proj:a#s1"]}),
+        ]
+        done = [subprocess.CompletedProcess([], 0, stdout=r, stderr="") for r in replies]
+        err = io.StringIO()
+        osa = self.ofs.OsaAdapter()
+        spec = self.ofs.Spec("proj:a#s1", "One", "fleet:proj:a#s1", project="proj:a", due="")
+        with mock.patch.object(
+            self.ofs.subprocess, "run", side_effect=done
+        ) as run, contextlib.redirect_stderr(err):
+            tasks = osa.list_tasks()
+            self.assertEqual(osa.upsert([spec]), ["proj:a#s1"])
+        self.assertEqual([(t.id, t.kind) for t in tasks], [("x", "project")])
+        script = run.call_args[0][0][-1]
+        req = json.loads(script.rsplit("})(", 1)[1].rsplit(")", 1)[0])
+        self.assertEqual((req["op"], req["agents"], req["fleet"]), ("upsert", "Agents", "Fleet"))
+        self.assertEqual(
+            req["specs"],
+            [
+                {
+                    "key": "proj:a#s1",
+                    "name": "One",
+                    "note": "fleet:proj:a#s1",
+                    "kind": "task",
+                    "tags": [],
+                    "flagged": False,
+                    "status": "active",
+                    "project": "proj:a",
+                    "folder": "",
+                    "due": "",
+                }
+            ],
+        )
+        self.assertEqual(
+            [line.split(" ", 1)[1] for line in err.getvalue().splitlines()],
+            ["of-sync: e1", "of-sync: proj:a#s1: no OmniFocus project"],
+        )
+
+
+OMNI_STUB = r"""
+let seq = 0;
+const all = { folder: [], project: [], task: [], tag: [] };
+const named = (list, n) => list.find((x) => x.name === n) || null;
+class Obj {
+  constructor(name, kind) {
+    this.id = { primaryKey: kind[0] + ++seq };
+    Object.assign(this, { name, note: "", flagged: false, tags: [], dueDate: null });
+    this.deferDate = null;
+    all[kind].push(this);
+  }
+  addTags(list) { this.tags = this.tags.concat(list); }
+  removeTags(list) { this.tags = this.tags.filter((t) => !list.includes(t)); }
+}
+class Folder extends Obj {
+  constructor(n, parent) { super(n, "folder"); this.parent = parent || null; }
+  folderNamed(n) { return named(all.folder.filter((f) => f.parent === this), n); }
+  projectNamed(n) { return named(all.project.filter((p) => p.parentFolder === this), n); }
+}
+class Tag extends Obj {
+  constructor(n, parent) { super(n, "tag"); this.parent = parent || null; }
+  tagNamed(n) { return named(all.tag.filter((t) => t.parent === this), n); }
+}
+class Task extends Obj {
+  constructor(n, where) {
+    super(n, "task");
+    this.containingProject = where instanceof Project ? where : null;
+    Object.assign(this, { project: null, completed: false, completionDate: null });
+    this.dropDate = null;
+  }
+  markComplete() { this.completed = true; this.completionDate = new Date(0); }
+  markIncomplete() { this.completed = false; this.completionDate = null; }
+  drop(everyRepeat) { this.dropDate = new Date(0); }
+  set active(on) { if (on) { this.dropDate = null; } }
+  static byIdentifier(id) { return all.task.find((t) => t.id.primaryKey === id) || null; }
+}
+class Project extends Obj {
+  constructor(n, folder) {
+    super(n, "project");
+    Object.assign(this, { parentFolder: folder || null, status: "active", completionDate: null });
+    const root = new Task(n, this);
+    root.project = this;
+    Object.defineProperty(root, "note", { get: () => this.note, set: (v) => {} });
+  }
+}
+Project.Status = { Active: "active", OnHold: "hold", Done: "done", Dropped: "dropped" };
+const inbox = { ending: "inbox" };
+const library = { ending: "top" };
+const folderNamed = (n) => named(all.folder.filter((f) => !f.parent), n);
+const tagNamed = (n) => named(all.tag.filter((t) => !t.parent), n);
+const projectNamed = (n) => named(all.project.filter((p) => !p.parentFolder), n);
+function moveSections(list, where) {
+  list.forEach((p) => { p.parentFolder = where === library.ending ? null : where; });
+}
+Object.defineProperty(globalThis, "flattenedProjects", { get: () => all.project.slice() });
+Object.defineProperty(globalThis, "flattenedTasks", { get: () => all.task.slice() });
+const path = (o) => (o && o.parent ? path(o.parent) + "/" : "") + (o ? o.name : "");
+function world() {
+  return {
+    folders: all.folder.map(path).sort(),
+    projects: all.project.map((p) => [p.name, path(p.parentFolder), p.status, p.flagged,
+      p.tags.map(path), p.dueDate && p.dueDate.getDate(), p.deferDate, p.note]),
+    tasks: all.task.filter((t) => !t.project).map((t) => [t.name,
+      t.containingProject ? t.containingProject.name : "", t.tags.map(path), t.flagged,
+      t.completed, !!t.dropDate, t.note]),
+  };
+}
+new Project("Agents");
+const out = [];
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class OmniScriptTest(FleetCase):
+    def run_js(self, *reqs: Any) -> List[Any]:
+        ofs = load_of_sync()
+        # A str request is raw JS run in between, as a user edit in OmniFocus.
+        calls = "".join(
+            (
+                r + "\n"
+                if isinstance(r, str)
+                else "out.push({});\n".format(ofs.OMNI_JS.replace("__REQ__", json.dumps(r)))
+            )
+            for r in reqs
+        )
+        script = OMNI_STUB + calls + "out.push(JSON.stringify(world()));\n"
+        script += "console.log(JSON.stringify(out));\n"
+        done = subprocess.run(["node", "-"], input=script, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return [json.loads(r) if r else r for r in json.loads(done.stdout)]
+
+    def test_upsert_builds_folders_projects_tags_and_reports_bad_items(self) -> None:
+        proj: Dict[str, Any] = {
+            "key": "proj:a",
+            "kind": "project",
+            "name": "Ship",
+            "note": "fleet:proj:a\nhalf",
+        }
+        proj.update(tags=["person/alice"], flagged=True, status="hold", folder="Fleet/Reviews")
+        proj.update(due="2026-12-10", defer="")
+        step: Dict[str, Any] = {
+            "key": "proj:a#s1",
+            "name": "Review",
+            "note": "fleet:proj:a#s1",
+            "flagged": False,
+        }
+        step.update(tags=["person/bob", "fleet-busy"], status="active", project="proj:a")
+        row: Dict[str, Any] = {
+            "key": "w1",
+            "name": "[ask] beta",
+            "note": "fleet:w1",
+            "tags": ["fleet-ask"],
+        }
+        row.update(flagged=True, status="active", project="Agents")
+        item: Dict[str, Any] = {
+            "key": "slack:C:1",
+            "name": "triage",
+            "note": "fleet:slack:C:1",
+            "tags": [],
+        }
+        item.update(flagged=False, status="active", project="")
+        bad = dict(step, key="proj:zz#s1", project="proj:zz")
+        gone = dict(step, key="proj:a#s2", name="Old", note="fleet:proj:a#s2", status="dropped")
+        gone["tags"] = ["fleet-dropped"]
+        specs = [proj, bad, step, row, item, gone]
+        up = {"op": "upsert", "agents": "Agents", "fleet": "Fleet", "specs": specs}
+        later = dict(up, specs=[dict(proj, status="done"), dict(step, status="done")])
+        first, again, listed, done, world = self.run_js(
+            up, up, {"op": "list", "newTag": "agent"}, later
+        )
+        self.assertEqual(
+            first,
+            {
+                "errors": ["proj:zz#s1: Error: no OmniFocus project for proj:zz"],
+                "failed": ["proj:zz#s1"],
+            },
+        )
+        self.assertEqual(again, first)
+        self.assertEqual(done, {"errors": [], "failed": []})
+        self.assertEqual(world["folders"], ["Fleet", "Fleet/Reviews"])
+        self.assertEqual(
+            world["projects"],
+            [
+                ["Agents", "Fleet", "active", False, [], None, None, ""],
+                ["Ship", "Fleet/Reviews", "done", True, ["person/alice"], 10, None, proj["note"]],
+            ],
+        )
+        self.assertEqual(
+            world["tasks"],
+            [
+                ["Review", "Ship", ["person/bob", "fleet-busy"], False, True, False, step["note"]],
+                ["[ask] beta", "Agents", ["fleet-ask"], True, False, False, "fleet:w1"],
+                ["triage", "", [], False, False, False, "fleet:slack:C:1"],
+                ["Old", "Ship", ["fleet-dropped"], False, False, True, gone["note"]],
+            ],
+        )
+        self.assertEqual(listed["errors"], [])
+        self.assertEqual(
+            sorted((t["name"], t.get("kind", "task"), t["completed"]) for t in listed["tasks"]),
+            [
+                ("Old", "task", True),
+                ("Review", "task", False),
+                ("Ship", "project", False),
+                ("[ask] beta", "task", False),
+                ("triage", "task", False),
+            ],
+        )
+        review = next(t for t in listed["tasks"] if t["name"] == "Review")
+        self.assertEqual((review["project"], review["project_key"]), ("Ship", "proj:a"))
+
+    def test_phase_tag_is_replaced_and_answer_kept_below_link_lines(self) -> None:
+        proj: Dict[str, Any] = {"key": "proj:a", "kind": "project", "name": "Ship"}
+        proj.update(note="fleet:proj:a\ncr draft https://r/1", flagged=False, status="active")
+        proj.update(tags=["person/alice", "phase/build"], folder="")
+        later = dict(proj, tags=["person/alice", "phase/review", "owner/ana"])
+        later["note"] = "fleet:proj:a\ncr published https://r/1"
+        user = 'all.project[1].note += "\\nanswer: ok";'
+        up = {"op": "upsert", "agents": "Agents", "fleet": "Fleet"}
+        first, again, world = self.run_js(dict(up, specs=[proj]), user, dict(up, specs=[later]))
+        self.assertEqual((first, again), ({"errors": [], "failed": []},) * 2)
+        ship = world["projects"][1]
+        self.assertEqual(ship[4], ["person/alice", "phase/review", "owner/ana"])
+        self.assertEqual(ship[7], "fleet:proj:a\ncr published https://r/1\nanswer: ok")
+
+    def test_a_done_rename_keeps_a_ticked_task_closed(self) -> None:
+        step: Dict[str, Any] = {"key": "proj:a#s1", "name": "Review", "note": "fleet:proj:a#s1"}
+        step.update(tags=[], flagged=False, status="active", project="")
+        up = {"op": "upsert", "agents": "Agents", "fleet": "Fleet", "specs": [step]}
+        tick = "all.task[1].markComplete();"
+        done = dict(up, specs=[dict(step, name="\u2705 Review", status="done")])
+        world = self.run_js(up, tick, done)[-1]
+        self.assertEqual(world["tasks"][0][0::4], ["\u2705 Review", True])
+
+
+if __name__ == "__main__":
+    unittest.main()
