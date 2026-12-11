@@ -22,6 +22,7 @@ else:
 PROJECT = "Agents"
 FOLDER = "Fleet"
 CLOSED = ("done", "dropped")
+DONE_MARK = "\u2705 "
 NEW_TAG = "agent"
 MAC_INBOX = "mac.jsonl"
 OSA_TIMEOUT = 30
@@ -372,6 +373,11 @@ def step_lines(step: fl.Row) -> List[str]:
     return out
 
 
+def marked(name: str, status: str) -> str:
+    base = name[len(DONE_MARK) :] if name.startswith(DONE_MARK) else name
+    return DONE_MARK + base if status == "done" else base
+
+
 def push(
     adapter: Adapter,
     tasks: List[OFTask],
@@ -394,10 +400,14 @@ def push(
                 specs.append(spec)
             return not closing
         if task.completed:
+            if closing:
+                if spec.status != "done" or task.name.startswith(DONE_MARK):
+                    return True
             # The baseline is the record's 'at' when the tick was read: done_at is the Mac's clock.
-            if closing or not reopen or at <= state["closed"][spec.key]:
+            elif not reopen or at <= state["closed"][spec.key]:
                 return True
-            reopened.add(spec.key)
+            else:
+                reopened.add(spec.key)
         elif closing:
             state["closed"].setdefault(spec.key, "")
         specs.append(spec)
@@ -409,7 +419,7 @@ def push(
         links = link_lines(proj)
         spec = Spec(
             pid,
-            str(proj.get("title") or pid),
+            marked(str(proj.get("title") or pid), status),
             lines("fleet:" + pid, fl.crew_line(proj, rows.values()), proj.get("note"), *links),
             kind="project",
             tags=project_tags(proj),
@@ -428,7 +438,7 @@ def push(
             tags = [t for t in step.get("tags") or [] if t != kind_tag] + [kind_tag]
             spec = Spec(
                 key,
-                str(step.get("title") or key),
+                marked(str(step.get("title") or key), sstate),
                 lines("fleet:" + key, step.get("need"), *step_lines(step)),
                 tags=tags + ["fleet-" + sstate],
                 flagged=sstate == "ask",

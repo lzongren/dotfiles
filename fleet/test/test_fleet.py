@@ -1795,6 +1795,49 @@ class OfSyncTest(FleetCase):
         self.assertEqual((s1.status, s2.status, proj.status), ("done", "dropped", "done"))
         self.assertEqual(json.loads(self.state.read_text())["closed"]["proj:a#s1"], "")
 
+    def test_done_projects_and_steps_get_a_check_mark_once(self) -> None:
+        self.cli("project", "set", "--id", "proj:a", "--title", "Ship X")
+        for sid, title in (("s1", "Review"), ("s2", "Post"), ("s3", "Ticked")):
+            self.step(sid, "--title", title, "--state", "busy")
+        self.sync()
+        proj, s1, s2, s3 = (self.of.find("project", "proj:a"),) + tuple(
+            self.task("proj:a#" + s) for s in ("s1", "s2", "s3")
+        )
+        assert proj is not None
+        self.step("s1", "--state", "done")
+        self.step("s2", "--state", "dropped")
+        self.of.tick(s3, "2026-01-01T00:00:01Z")
+        self.sync()
+        self.of.tick(proj, "2026-01-01T00:00:02Z")
+        first = self.sync()
+        self.assertEqual(
+            sorted((i["kind"], i["row"]) for i in first),
+            [("complete", "proj:a"), ("complete", "proj:a#s3")],
+        )
+        self.assertEqual((s1.name, s1.status), ("\u2705 Review", "done"))
+        self.assertEqual((s2.name, s2.status), ("Post", "dropped"))
+        self.assertEqual((proj.name, s3.name), ("Ship X", "Ticked"))
+
+        self.step("s3", "--state", "done")
+        self.cli("project", "set", "--id", "proj:a", "--status", "done")
+        with mock.patch.object(self.of, "upsert", wraps=self.of.upsert) as up:
+            self.assertEqual(self.sync(), first)
+            self.assertEqual(sorted(s.key for s in up.call_args[0][0]), ["proj:a", "proj:a#s3"])
+            self.assertEqual(self.sync(), first)
+            self.assertEqual(up.call_count, 1)
+        self.assertEqual((proj.name, proj.status), ("\u2705 Ship X", "done"))
+        self.assertEqual(
+            (s3.name, s3.status, s3.done_at), ("\u2705 Ticked", "done", "2026-01-01T00:00:01Z")
+        )
+
+        self.cli(
+            "project", "set", "--id", "proj:a", "--status", "active", at="2999-01-01T00:00:00Z"
+        )
+        self.step("s1", "--state", "todo", at="2999-01-01T00:00:00Z")
+        self.assertEqual(self.sync(), first)
+        self.assertEqual((proj.name, proj.status), ("Ship X", "active"))
+        self.assertEqual((s1.name, s1.status), ("Review", "active"))
+
     def test_read_back_of_steps_projects_and_user_tasks(self) -> None:
         self.cli("project", "set", "--id", "proj:a", "--title", "A")
         self.cli("project", "set", "--id", "proj:b", "--title", "B")
@@ -2116,6 +2159,15 @@ class OmniScriptTest(FleetCase):
         ship = world["projects"][1]
         self.assertEqual(ship[4], ["person/alice", "phase/review", "owner/ana"])
         self.assertEqual(ship[7], "fleet:proj:a\ncr published https://r/1\nanswer: ok")
+
+    def test_a_done_rename_keeps_a_ticked_task_closed(self) -> None:
+        step: Dict[str, Any] = {"key": "proj:a#s1", "name": "Review", "note": "fleet:proj:a#s1"}
+        step.update(tags=[], flagged=False, status="active", project="")
+        up = {"op": "upsert", "agents": "Agents", "fleet": "Fleet", "specs": [step]}
+        tick = "all.task[1].markComplete();"
+        done = dict(up, specs=[dict(step, name="\u2705 Review", status="done")])
+        world = self.run_js(up, tick, done)[-1]
+        self.assertEqual(world["tasks"][0][0::4], ["\u2705 Review", True])
 
 
 if __name__ == "__main__":
