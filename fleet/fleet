@@ -14,7 +14,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NoReturn, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, NoReturn, Optional, Set, Tuple
 from xml.etree import ElementTree
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -50,6 +50,9 @@ SET_FIELDS = ("title", "folder", "status", "note", "flagged", "due", "defer", "p
 STEP_FIELDS = ("title", "state", "due", "need", "kind", "session", "rec", "answer", "waiting_on")
 STEP_TEXT = ("need", "rec", "answer", "checked")
 CLOSED = ("done", "dropped")
+BARE_KEYS = ("id", "title", "state", "kind", "at")
+# metrics compares the session with the next dispatch; --resume checks the folder.
+SLIM_KEYS = BARE_KEYS + ("session", "folder")
 ASK_MAX = 600
 PROOF_MAX = 300
 PROOF_COUNT = 5
@@ -291,12 +294,33 @@ def evidence_cuts(rec: fl.Row) -> List[Tuple[Any, Any]]:
     return [(found, n) for n in range(len(found))]
 
 
-def fit(project: fl.Row) -> fl.Row:
+def slim(project: fl.Row, keep: Optional[str] = None, keys: Tuple[str, ...] = SLIM_KEYS) -> None:
+    # Earlier lines of the file and archive/ copies keep the full steps.
+    project["steps"] = [
+        {k: s[k] for k in keys if k in s} if s.get("state") in CLOSED and s.get("id") != keep else s
+        for s in project.get("steps") or []
+    ]
+
+
+def fit(project: fl.Row, sid: Optional[str] = None, fields: Iterable[str] = ()) -> fl.Row:
+    """Fit in one line after a write of `fields` on step sid, or on the project (sid None)."""
     project["note"] = str(project.get("note", ""))[:NOTE_MAX]
-    cuts: List[Tuple[Any, Any]] = [(project, "note")]
+    # No earlier line has what this call wrote, so its step stays and its texts are cut last.
+    for keys in (SLIM_KEYS, BARE_KEYS):
+        if size(project) >= fl.MAX_LINE:
+            slim(project, sid, keys)
+    old: List[Tuple[Any, Any]] = []
+    new: List[Tuple[Any, Any]] = []
+    (new if sid is None and "note" in fields else old).append((project, "note"))
     for step in project["steps"]:
-        cuts += [(step, key) for key in STEP_TEXT if step.get(key)] + evidence_cuts(step)
-    return shrink(project, cuts)
+        mine = fields if step.get("id") == sid else ()
+        for key in STEP_TEXT:
+            if step.get(key):
+                (new if key in mine else old).append((step, key))
+        (new if "evidence" in mine else old).extend(evidence_cuts(step))
+    spare = sum(len(json.dumps(obj[key], ensure_ascii=False).encode()) - 2 for obj, key in old)
+    # A new text too long for the line is cut anyway: do not empty the old ones for it.
+    return shrink(project, old if size(project) - spare < fl.MAX_LINE else old + new)
 
 
 def proof(evidence: Optional[List[str]], checked: Optional[str]) -> fl.Row:
@@ -420,7 +444,7 @@ def cmd_project_set(args: argparse.Namespace) -> int:
         rec["at"] = fl.now()
         if rec["status"] != before:
             rec["status_at"] = rec["at"]
-        return fit(rec)
+        return fit(rec, fields=() if args.note is None else ("note",))
 
     fl.update(fl.projects_path(), args.id, change)
     return 0
@@ -450,7 +474,7 @@ def step_change(
             if fields.get("state", step.get("state")) != step.get("state"):
                 step["at"] = old["at"]
         step.update(fields)
-        return fit(old)
+        return fit(old, sid, fields)
 
     return change
 
@@ -513,6 +537,22 @@ def cmd_project_link(args: argparse.Namespace) -> int:
         return fit(old)
 
     fl.update(fl.projects_path(), args.project, change)
+    return 0
+
+
+def cmd_project_compact(args: argparse.Namespace) -> int:
+    sizes: List[int] = []
+
+    def change(old: Optional[fl.Row]) -> fl.Row:
+        if old is None:
+            sys.exit("fleet: no project {} on this host".format(args.id))
+        sizes.append(size(old))
+        slim(old)
+        sizes.append(size(old))
+        return old
+
+    fl.update(fl.projects_path(), args.id, change)
+    print("{}: {} -> {} bytes".format(args.id, *sizes))
     return 0
 
 
@@ -671,6 +711,13 @@ def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str) -
     return 0
 
 
+def check_resume(step: fl.Row, folder: str) -> None:
+    # Claude keeps sessions per folder: a resume elsewhere finds no conversation.
+    ran = step.get("folder")
+    if ran and ran != folder:
+        sys.exit("fleet: step {} ran in {}; resume there".format(step.get("id"), ran))
+
+
 def cmd_dispatch(args: argparse.Namespace) -> int:
     role = role_may("dispatch", ("lead", "plead"))
     mine = agent_env()
@@ -692,10 +739,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         step = next((s for s in proj.get("steps") or [] if s.get("id") == args.step), None)
         if args.step and step is None:
             sys.exit("fleet: no step {} in {}".format(args.step, args.project))
-        # Claude keeps sessions per folder: a resume elsewhere finds no conversation.
-        ran = (step or {}).get("folder")
-        if args.resume and ran and ran != folder:
-            sys.exit("fleet: step {} ran in {}; resume there".format(args.step, ran))
+        if args.resume:
+            check_resume(step or {}, folder)
     text = args.text
     if args.text_file is not None:
         try:
@@ -1555,6 +1600,10 @@ def project_parser(sub: Any) -> None:
     p.add_argument("--state")
     p.add_argument("--seen")
     p.set_defaults(fn=cmd_project_link)
+
+    p = what.add_parser("compact", help="cut closed steps to {}".format(", ".join(SLIM_KEYS)))
+    p.add_argument("--id", required=True, type=project_id)
+    p.set_defaults(fn=cmd_project_compact)
 
 
 def parser() -> argparse.ArgumentParser:
