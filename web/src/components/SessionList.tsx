@@ -54,6 +54,8 @@ export function SessionList({
   seenAt = () => Infinity,
   active,
   onAttach,
+  archived = new Set(),
+  onArchive,
 }: {
   sessions: Session[]
   insights?: Map<string, AgentInsight>
@@ -61,10 +63,14 @@ export function SessionList({
   seenAt?: (name: string) => number
   active: string | null
   onAttach: (name: string) => void
+  archived?: Set<string>
+  onArchive?: (name: string, on: boolean) => void
 }) {
   const id = useId()
   const [, rerender] = useReducer((n: number) => n + 1, 0)
   const [parkedOpen, setParkedOpen] = useState(false)
+  const [archiveOpen, setArchiveOpen] = useState(false)
+  const [menu, setMenu] = useState<{ name: string; x: number; y: number } | null>(null)
   const navRef = useRef<HTMLElement | null>(null)
   const pointerInside = useRef(false)
   const held = useRef<Array<{ name: string; lane: Lane }>>([])
@@ -89,7 +95,7 @@ export function SessionList({
     GROUPS.map(({ lane }) => [
       lane,
       sessions
-        .filter((s) => lanes.get(s.name) === lane)
+        .filter((s) => !archived.has(s.name) && lanes.get(s.name) === lane)
         .sort((a, b) => order[lane](a, b) || a.name.localeCompare(b.name))
         .map((s) => s.name),
     ]),
@@ -101,12 +107,14 @@ export function SessionList({
   const placed = (lane: Lane) =>
     holding
       ? [
-          ...held.current.filter((p) => p.lane === lane && byName.has(p.name)).map((p) => p.name),
+          ...held.current.filter((p) => p.lane === lane && byName.has(p.name) && !archived.has(p.name)).map((p) => p.name),
           ...(live.get(lane) ?? []).filter((n) => !placedNames.has(n)),
         ]
       : (live.get(lane) ?? [])
+  const stored = sessions.filter((s) => archived.has(s.name)).sort((a, b) => b.activityEpoch - a.activityEpoch).map((s) => s.name)
+  const needing = stored.filter((n) => lanes.get(n) === 'blocked').length
   const ringing = sessions
-    .filter((s) => s.bell)
+    .filter((s) => s.bell && !archived.has(s.name))
     .map((s) => s.name)
     .sort()
 
@@ -130,6 +138,12 @@ export function SessionList({
           title={s.attachable ? [s.name, info.text, s.path, s.attached ? `attached in ${s.clients > 1 ? `${s.clients} terminals` : 'a terminal'}` : ''].filter(Boolean).join('\n') : 'this name cannot be used from the web'}
           onClick={() => {
             if (s.attachable) onAttach(s.name)
+          }}
+          onContextMenu={(event) => {
+            if (!onArchive) return
+            event.preventDefault()
+            const box = event.currentTarget.getBoundingClientRect()
+            setMenu({ name: s.name, x: event.clientX || box.left + 16, y: event.clientY || box.bottom })
           }}
         >
           <StateIcon tone={tone} />
@@ -200,6 +214,37 @@ export function SessionList({
           </div>
         )
       })}
+      {archived.size ? (
+        <div className="session-group" data-lane="archived" role="group" aria-labelledby={`${id}-archived`}>
+          <h2 id={`${id}-archived`} className="session-group-head">
+            <button type="button" aria-expanded={archiveOpen} onClick={() => setArchiveOpen(!archiveOpen)}>
+              <Icon name="next" size={14} />
+              Archived <span className="session-count">{archived.size}</span>
+              {needing ? ` · ${needing} need${needing === 1 ? 's' : ''} you` : ''}
+            </button>
+          </h2>
+          {archiveOpen ? <ul className="session-list">{stored.map(row)}</ul> : null}
+        </div>
+      ) : null}
+      {menu && onArchive ? (
+        <div className="session-menu" role="menu" aria-label={`${menu.name} actions`} style={{ left: menu.x, top: menu.y }}>
+          <button
+            type="button"
+            role="menuitem"
+            autoFocus
+            onClick={() => {
+              onArchive(menu.name, !archived.has(menu.name))
+              setMenu(null)
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setMenu(null)
+            }}
+            onBlur={() => setMenu(null)}
+          >
+            {archived.has(menu.name) ? 'Restore' : 'Archive'} {menu.name}
+          </button>
+        </div>
+      ) : null}
     </nav>
   )
 }

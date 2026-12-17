@@ -18,6 +18,7 @@ const SESSIONS_POLL_MS = 5000
 const INSIGHTS_POLL_MS = 15000
 
 const SIDEBAR_KEY = 'devbox.sidebar'
+const ARCHIVE_KEY = 'devbox.archived'
 const SIDEBAR = { min: 200, initial: 320, max: 640 }
 
 function storedWidth(): number {
@@ -104,6 +105,13 @@ export function App() {
   const [insights, setInsights] = useState<Map<string, AgentInsight>>(() => new Map())
   const [seenVersion, setSeenVersion] = useState(0)
   const [sidebarWidth, setSidebarWidth] = useState(storedWidth)
+  const [archive, setArchive] = useState<Record<string, number>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(ARCHIVE_KEY) ?? '{}') as Record<string, number>
+    } catch {
+      return {}
+    }
+  })
   const [dock, setDock] = useState<FileRef | null>(null)
   const insightsAt = useRef(0)
   const failing = useRef(false)
@@ -221,8 +229,21 @@ export function App() {
   }, [retry])
 
   const host = data?.host ?? ''
+  const archived = new Set((data?.sessions ?? []).filter((s) => archive[`${host}:${s.name}`] !== undefined).map((s) => s.name))
+  const shown = (data?.sessions ?? []).filter((s) => !archived.has(s.name))
+  const setArchived = (name: string, on: boolean) => {
+    const next = { ...archive }
+    if (on) next[`${host}:${name}`] = Date.now()
+    else delete next[`${host}:${name}`]
+    setArchive(next)
+    try {
+      localStorage.setItem(ARCHIVE_KEY, JSON.stringify(next))
+    } catch {
+      void 0
+    }
+  }
   const lanes = new Map<Lane, number>()
-  for (const s of data?.sessions ?? []) {
+  for (const s of shown) {
     const lane = laneOf(s, insights.get(s.name), seenAt(s.name), now)
     lanes.set(lane, (lanes.get(lane) ?? 0) + 1)
   }
@@ -304,6 +325,8 @@ export function App() {
             seenAt={seenAt}
             active={activeTab}
             onAttach={openTerminal}
+            archived={archived}
+            onArchive={setArchived}
           />
         </div>
         {status}
@@ -328,7 +351,7 @@ export function App() {
         />
         <div className="overview-wrap" hidden={activeTab !== null}>
           <Overview
-            sessions={data.sessions}
+            sessions={shown}
             insights={insights}
             now={now}
             seenAt={seenAt}

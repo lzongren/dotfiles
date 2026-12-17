@@ -290,6 +290,26 @@ describe('App', () => {
     expect(handle).toHaveAttribute('aria-valuenow', '320')
   })
 
+  it('archives a session from the sidebar so it leaves the overview and the tab count, and keeps it archived after a reload', async () => {
+    const waiting: AgentInsight = { session: 'cc-demo', agent: 'claude', state: 'waiting', title: 'Fix flaky retry test', artifacts: [], commits: 0 }
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [waiting] }))
+    const { unmount } = render(<App />)
+    await flush()
+    expect(document.title).toBe('(1) stub-host · devbox')
+    fireEvent.contextMenu(sidebar().getByRole('button', { name: /^cc-demo/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Archive cc-demo' }))
+    await flush()
+    expect(document.title).toBe('stub-host · devbox')
+    expect(screen.getByRole('region', { name: 'overview' })).not.toHaveTextContent('Fix flaky retry test')
+    expect(sidebar().getByRole('button', { name: /^Archived 1/ })).toHaveTextContent('1 needs you')
+    unmount()
+    render(<App />)
+    await flush()
+    expect(sidebar().queryByRole('button', { name: /^cc-demo/ })).toBeNull()
+    expect(sidebar().getByRole('button', { name: /^Archived 1/ })).toBeInTheDocument()
+  })
+
   it('counts what wants you in the tab title and badges the icon', async () => {
     const link = document.createElement('link')
     link.rel = 'icon'
