@@ -456,6 +456,10 @@ function Detail({
   )
 }
 
+function noticeText(notice: { name: string; archived: boolean }): string {
+  return notice.archived ? `Archived ${notice.name}. Restore it with Undo here or from Archived in the sidebar.` : `Restored ${notice.name}.`
+}
+
 export function ignoredTarget(target: EventTarget | null): boolean {
   return (
     document.querySelector('dialog[open]') !== null ||
@@ -472,6 +476,7 @@ export function Overview({
   onOpen,
   onSeen,
   onArchive,
+  onRestore,
   onDock,
 }: {
   sessions: Session[]
@@ -482,6 +487,7 @@ export function Overview({
   onOpen: (name: string) => void
   onSeen: (names: string[]) => void
   onArchive?: (name: string) => void
+  onRestore?: (name: string) => void
   onDock?: (file: FileRef) => void
 }) {
   const id = useId()
@@ -489,13 +495,15 @@ export function Overview({
   const [parkedOpen, setParkedOpen] = useState(false)
   const [opened, setOpened] = useState<Set<string>>(() => new Set())
   const [preview, setPreview] = useState<FileRef | null>(null)
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState<{ name: string; archived: boolean; gone: boolean; selected: string | null } | null>(null)
   const [, rerender] = useReducer((n: number) => n + 1, 0)
   const lanesRef = useRef<HTMLDivElement | null>(null)
   const detailRef = useRef<HTMLElement | null>(null)
   const pointerInside = useRef(false)
   const held = useRef<Shelf[] | null>(null)
   const refocus = useRef<string | null>(null)
+  const undoRef = useRef<HTMLButtonElement | null>(null)
+  const focusUndo = useRef(false)
   const keys = useRef<(event: KeyboardEvent) => void>(() => undefined)
 
   const rows = new Map<string, Row>(
@@ -530,16 +538,33 @@ export function Overview({
     card?.focus({ preventScroll: true })
     card?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }
-  const archive = (name: string) => {
+  const archive = (name: string, fromKey: boolean) => {
     if (!onArchive) return
     const index = order.indexOf(name)
-    const next = index < 0 ? null : (order[index + 1] ?? order[index - 1] ?? null)
     onArchive(name)
-    setNotice(`Archived ${name}. Restore it from Archived in the sidebar.`)
-    refocus.current = next
-    setSelected(next)
+    setNotice({ name, archived: true, gone: false, selected })
+    setSelected(null)
+    if (fromKey) refocus.current = index < 0 ? null : (order[index + 1] ?? order[index - 1] ?? null)
+    focusUndo.current = !fromKey
   }
+  const undo = () => {
+    if (!notice || !onRestore) return
+    onRestore(notice.name)
+    setNotice({ ...notice, archived: false })
+    refocus.current = notice.name
+    setSelected(notice.selected)
+  }
+  const listed = notice !== null && rows.has(notice.name)
   useEffect(() => {
+    if (!notice?.archived) return
+    if (!listed && !notice.gone) setNotice({ ...notice, gone: true })
+    else if (listed && notice.gone) setNotice(null)
+  }, [notice, listed])
+  useEffect(() => {
+    if (focusUndo.current) {
+      focusUndo.current = false
+      undoRef.current?.focus()
+    }
     if (refocus.current === null) return
     const name = refocus.current
     refocus.current = null
@@ -582,7 +607,7 @@ export function Overview({
       onSeen([target.session.name])
     } else if (event.key === '#' && !event.repeat && target && onArchive) {
       if (!onCard && event.target !== document.body && !(event.target instanceof Node && detailRef.current?.contains(event.target))) return
-      archive(target.session.name)
+      archive(target.session.name, true)
     } else {
       return
     }
@@ -716,7 +741,7 @@ export function Overview({
             now={now}
             onOpen={() => onOpen(current.session.name)}
             onSeen={() => onSeen([current.session.name])}
-            onArchive={onArchive ? () => archive(current.session.name) : undefined}
+            onArchive={onArchive ? () => archive(current.session.name, false) : undefined}
             onPick={setPreview}
             related={(related.get(current.session.name) ?? []).flatMap((n) => rows.get(n) ?? [])}
             onRelated={(name) => {
@@ -727,6 +752,14 @@ export function Overview({
           />
         ) : (
           <div className="detail-body">
+            {notice?.archived && onRestore ? (
+              <p className="archive-note">
+                <span>{noticeText(notice)}</span>
+                <button type="button" className="lane-action" ref={undoRef} aria-label={`Undo archive ${notice.name}`} onClick={undo}>
+                  Undo
+                </button>
+              </p>
+            ) : null}
             <h2 className="detail-title">Latest artifacts</h2>
             {selected !== null ? <p className="lane-empty">{selected} has ended.</p> : null}
             {artifacts.length > 0 ? (
@@ -756,7 +789,7 @@ export function Overview({
       </aside>
       {onArchive ? (
         <p className="visually-hidden" role="status">
-          {notice}
+          {notice ? noticeText(notice) : ''}
         </p>
       ) : null}
       {preview ? (

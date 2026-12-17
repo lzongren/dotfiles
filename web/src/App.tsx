@@ -359,6 +359,7 @@ export function App() {
             onOpen={openTerminal}
             onSeen={seen}
             onArchive={(name) => setArchived(name, true)}
+            onRestore={(name) => setArchived(name, false)}
             onDock={openBeside}
           />
         </div>

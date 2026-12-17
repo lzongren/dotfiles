@@ -328,6 +328,22 @@ describe('App', () => {
     expect(screen.getByRole('region', { name: 'overview' })).toHaveTextContent('Fix flaky retry test')
   })
 
+  it('brings an archived session back with Undo in the details pane', async () => {
+    const waiting: AgentInsight = { session: 'cc-demo', agent: 'claude', state: 'waiting', title: 'Fix flaky retry test', artifacts: [], commits: 0 }
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [waiting] }))
+    render(<App />)
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: 'Fix flaky retry test' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Archive cc-demo' }))
+    await flush()
+    expect(sidebar().getByRole('button', { name: /^Archived 1/ })).toBeInTheDocument()
+    fireEvent.click(within(screen.getByRole('complementary', { name: 'session details' })).getByRole('button', { name: 'Undo archive cc-demo' }))
+    await flush()
+    expect(sidebar().queryByRole('button', { name: /^Archived/ })).toBeNull()
+    expect(screen.getByRole('article', { name: 'cc-demo details' })).toBeInTheDocument()
+  })
+
   it('counts what wants you in the tab title and badges the icon', async () => {
     const link = document.createElement('link')
     link.rel = 'icon'

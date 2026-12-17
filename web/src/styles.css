@@ -2054,6 +2054,20 @@ kbd {
   margin-top: 28px;
 }
 
+.archive-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 24px;
+  padding: 8px 12px;
+  border: 1px solid var(--control);
+  border-radius: 8px;
+  background: var(--raised);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
 .detail-state {
   display: flex;
   align-items: center;
