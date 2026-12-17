@@ -249,7 +249,8 @@ export function App() {
     lanes.set(lane, (lanes.get(lane) ?? 0) + 1)
   }
   const lane = (l: Lane) => lanes.get(l) ?? 0
-  const waiting = lane('blocked') + lane('ready')
+  const blocked = lane('blocked')
+  const counted = `${blocked > 0 ? `(${blocked}!) ` : ''}${lane('ready') > 0 ? `${lane('ready')} new · ` : ''}`
   useEffect(() => {
     try {
       localStorage.setItem(SIDEBAR_KEY, String(sidebarWidth))
@@ -259,9 +260,9 @@ export function App() {
   }, [sidebarWidth])
   useEffect(() => {
     const place = activeTab ?? host
-    document.title = `${waiting > 0 ? `(${waiting}) ` : ''}${place ? `${place} · ` : ''}devbox`
-    document.querySelector('link[rel="icon"]')?.setAttribute('href', waiting > 0 ? '/favicon-alert.svg' : '/favicon.svg')
-  }, [waiting, activeTab, host])
+    document.title = `${counted}${place ? `${place} · ` : ''}devbox`
+    document.querySelector('link[rel="icon"]')?.setAttribute('href', blocked > 0 ? '/favicon-alert.svg' : '/favicon.svg')
+  }, [counted, blocked, activeTab, host])
 
   const status = (
     <ConnectionStatus

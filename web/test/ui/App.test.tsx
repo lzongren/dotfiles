@@ -296,7 +296,7 @@ describe('App', () => {
     insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [waiting] }))
     const { unmount } = render(<App />)
     await flush()
-    expect(document.title).toBe('(1) stub-host · devbox')
+    expect(document.title).toBe('(1!) stub-host · devbox')
     fireEvent.contextMenu(sidebar().getByRole('button', { name: /^cc-demo/ }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Archive cc-demo' }))
     await flush()
@@ -371,10 +371,32 @@ describe('App', () => {
     insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [waiting] }))
     render(<App />)
     await flush()
-    expect(document.title).toBe('(1) stub-host · devbox')
+    expect(document.title).toBe('(1!) stub-host · devbox')
     expect(link.getAttribute('href')).toBe('/favicon-alert.svg')
     fireEvent.click(sidebar().getByRole('button', { name: /api/ }))
-    expect(document.title).toBe('(1) api · devbox')
+    expect(document.title).toBe('(1!) api · devbox')
+    link.remove()
+  })
+
+  it('splits the title into blocked and new, and shows the alert icon only while something is blocked', async () => {
+    const link = document.createElement('link')
+    link.rel = 'icon'
+    link.href = '/favicon.svg'
+    document.head.append(link)
+    const done = (name: string): AgentInsight => ({ session: name, agent: 'claude', state: 'ready', turnAt: NOW_EPOCH - 30, artifacts: [], commits: 0 })
+    let agents: AgentInsight[] = [{ session: 'cc-demo', agent: 'claude', state: 'waiting', artifacts: [], commits: 0 }, done('api'), done('main')]
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents }))
+    render(<App />)
+    await flush()
+    expect(document.title).toBe('(1!) 2 new · stub-host · devbox')
+    expect(link.getAttribute('href')).toBe('/favicon-alert.svg')
+    agents = [done('cc-demo'), done('api'), done('main')]
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15100)
+    })
+    expect(document.title).toBe('3 new · stub-host · devbox')
+    expect(link.getAttribute('href')).toBe('/favicon.svg')
     link.remove()
   })
 
