@@ -356,13 +356,6 @@ function Detail({
             Open terminal
             <kbd aria-hidden="true">↵</kbd>
           </button>
-          {row.fresh ? (
-            <button type="button" onClick={onSeen}>
-              <Icon name="eye" />
-              Mark seen
-              <kbd aria-hidden="true">e</kbd>
-            </button>
-          ) : null}
           {onArchive ? (
             <button
               type="button"
@@ -375,6 +368,13 @@ function Detail({
               <Icon name="archive" />
               Archive
               <kbd aria-hidden="true">#</kbd>
+            </button>
+          ) : null}
+          {row.fresh ? (
+            <button type="button" onClick={onSeen}>
+              <Icon name="eye" />
+              Mark seen
+              <kbd aria-hidden="true">e</kbd>
             </button>
           ) : null}
         </div>

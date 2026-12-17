@@ -402,6 +402,15 @@ describe('Overview details', () => {
     expect(screen.getByRole('status')).toHaveTextContent('Archived newer. Restore it from Archived in the sidebar.')
   })
 
+  it('keeps Archive in the same place whether or not Mark seen is offered', () => {
+    const view = renderOverview({ onArchive: vi.fn() })
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn' }))
+    const actions = () => within(screen.getByRole('article', { name: 'newer details' })).getAllByRole('button').slice(0, 3).map((b) => b.getAttribute('aria-label') ?? b.textContent)
+    expect(actions()).toEqual(['Open terminal↵', 'Archive newer', 'Mark seene'])
+    view.rerender({ seenAt: () => sec(0) })
+    expect(actions().slice(0, 2)).toEqual(['Open terminal↵', 'Archive newer'])
+  })
+
   it('selects the previous tile after archiving the last one, and nothing after archiving the only one', () => {
     const onArchive = vi.fn()
     const two = [session('alpha'), session('beta', { activityEpoch: sec(30) })]
