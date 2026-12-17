@@ -796,6 +796,11 @@ kbd {
   min-width: 0;
 }
 
+.session-restore {
+  height: 24px;
+  padding: 0 6px;
+}
+
 .session-bell {
   display: inline-flex;
   color: var(--bell);
