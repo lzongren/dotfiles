@@ -20,7 +20,7 @@ fail=0
 # Resolve real bats-core (skip the Amazon toolbox 'bats' if it shadows PATH).
 BATS=""
 for c in /opt/homebrew/bin/bats /usr/local/bin/bats "$(command -v bats 2>/dev/null || true)"; do
-  [ -x "$c" ] && "$c" --version 2>&1 | grep -qi '^Bats' && {
+  [ -x "$c" ] && grep -qi '^Bats' < <("$c" --version 2>&1) && {
     BATS="$c"
     break
   }
@@ -54,11 +54,12 @@ fi
 
 echo "${BOLD}shfmt${RESET}"
 if command -v shfmt >/dev/null 2>&1; then
-  shfmt -i 2 -ci -d "${SCRIPTS[@]}" &&
-    echo "${GREEN}✓ shfmt clean${RESET}" || {
+  if shfmt -i 2 -ci -d "${SCRIPTS[@]}"; then
+    echo "${GREEN}✓ shfmt clean${RESET}"
+  else
     echo "${RED}✗ run: shfmt -i 2 -ci -w ${SCRIPTS[*]}${RESET}"
     fail=1
-  }
+  fi
 elif $STRICT; then
   echo "${RED}✗ shfmt not installed (required in CI)${RESET}"
   fail=1
