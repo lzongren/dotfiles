@@ -15,6 +15,7 @@ import {
 import { loadConfig } from './config.js'
 import { BodyError, readBody, readJson } from './body.js'
 import { detach, openLocal, runAgentProbe, runUpload, spawnAttachPty, statusRaw } from './exec.js'
+import { isRemoteDir, reviveScript } from './revive.js'
 import { allowed, localMirror, openable, parseRemoteRead, readMirror, readOutputMax, readTimeout, remoteReadScript, resolveMirror } from './files.js'
 import { readGhostty } from './ghostty.js'
 import type { InsightsResponse } from '../src/shared/types.js'
@@ -133,6 +134,30 @@ export async function createApp(opts: AppOptions): Promise<App> {
             } else {
               sendJson(res, 500, { error: 'internal', message: 'could not start the session' })
             }
+          })
+        return
+      }
+      if (url.pathname === '/api/sessions/revive' && req.method === 'POST') {
+        readJson(req)
+          .then(async (raw) => {
+            const body = (raw ?? {}) as { name?: unknown; path?: unknown; agent?: unknown }
+            const name = typeof body.name === 'string' ? body.name : ''
+            if (!SESSION_NAME_RE.test(name) || !isRemoteDir(body.path) || !isAgentChoice(body.agent)) {
+              return sendJson(res, 400, { error: 'bad_request', message: 'needs a session name, its absolute folder and cc, codex or shell' })
+            }
+            const result = await runAgentProbe(config.host, reviveScript(name, body.path, body.agent), 20000)
+            const state = result.exitCode === 0 ? result.stdout.trim().split('\n').pop() : ''
+            if (state === 'created' || state === 'exists') {
+              getSessions.invalidate()
+              return sendJson(res, state === 'created' ? 201 : 200, { name, state })
+            }
+            if (state === 'gone') return sendJson(res, 409, { error: 'folder_gone', message: 'its folder no longer exists on the host' })
+            if (state === 'noserver') return sendJson(res, 409, { error: 'no_tmux', message: "tmux isn't running on the host · restore your sessions there first" })
+            return sendJson(res, 502, { error: 'remote_unreachable', message: result.stderr.trim() || 'could not start the session again' })
+          })
+          .catch((err: unknown) => {
+            if (err instanceof BodyError) sendJson(res, err.status, { error: 'bad_request', message: err.message })
+            else sendJson(res, 500, { error: 'internal', message: 'could not start the session again' })
           })
         return
       }

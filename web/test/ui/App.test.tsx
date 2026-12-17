@@ -3,7 +3,14 @@ import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 
 vi.mock('../../src/components/Terminal', () => ({
-  TerminalPane: ({ name, side }: { name: string; side?: ReactNode }) => <div data-testid={`term-${name}`}>{side}</div>,
+  TerminalPane: ({ name, side, onRevive }: { name: string; side?: ReactNode; onRevive?: () => Promise<string | null> }) => (
+    <div data-testid={`term-${name}`}>
+      {side}
+      <button type="button" onClick={() => void onRevive?.().then((problem) => document.body.setAttribute('data-revived', problem ?? 'ok'))}>
+        revive {name}
+      </button>
+    </div>
+  ),
 }))
 
 vi.mock('../../src/components/WorkspacePalette', () => ({
@@ -318,6 +325,32 @@ describe('App', () => {
     fireEvent.click(sidebar().getByRole('button', { name: /api/ }))
     expect(document.title).toBe('(1) api · devbox')
     link.remove()
+  })
+
+  it("starts a session that ended again in the folder and with the agent it last had, even after it left the session list", async () => {
+    const posts: Array<{ url: string; body: unknown }> = []
+    let rows = ROWS
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        posts.push({ url, body: JSON.parse(String(init.body)) })
+        return response({ name: 'cc-demo', state: 'created' }, 201)
+      }
+      return response(okBody(rows))
+    })
+    insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [{ session: 'cc-demo', agent: 'claude', state: 'ready', artifacts: [], commits: 0 }] }))
+    render(<App />)
+    await flush()
+    fireEvent.click(sidebar().getByRole('button', { name: /^cc-demo/ }))
+    rows = ROWS.filter((r) => r.name !== 'cc-demo')
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000)
+    })
+    expect(sidebar().queryByRole('button', { name: /^cc-demo/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'revive cc-demo' }))
+    await flush()
+    expect(posts).toEqual([{ url: '/api/sessions/revive', body: { name: 'cc-demo', path: '/home/me', agent: 'cc' } }])
+    expect(document.body.getAttribute('data-revived')).toBe('ok')
+    document.body.removeAttribute('data-revived')
   })
 
   it('polls agent details every 15 seconds', async () => {

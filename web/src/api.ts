@@ -71,6 +71,10 @@ export function createSession(body: CreateSessionRequest): Promise<ApiResult<Cre
   return fetchJson<CreateSessionResponse>('/api/sessions', { method: 'POST', body })
 }
 
+export function reviveSession(body: { name: string; path: string; agent: 'cc' | 'codex' | 'shell' }): Promise<ApiResult<{ name: string; state: 'created' | 'exists' }>> {
+  return fetchJson<{ name: string; state: 'created' | 'exists' }>('/api/sessions/revive', { method: 'POST', body })
+}
+
 export function getTheme(): Promise<ApiResult<ThemeResponse>> {
   return fetchJson<ThemeResponse>('/api/theme')
 }
