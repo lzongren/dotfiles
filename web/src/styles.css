@@ -1951,12 +1951,10 @@ kbd {
   display: flex;
   gap: 4px;
   opacity: 0;
-  pointer-events: none;
 }
 
 .tile:is(:hover, :focus-within) .card-actions {
   opacity: 1;
-  pointer-events: auto;
 }
 
 .tile:is(:hover, :focus-within) .card:not(.card-row) :is(.card-age, .session-chip) {
