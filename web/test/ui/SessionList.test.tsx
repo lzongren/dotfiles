@@ -83,6 +83,14 @@ describe('SessionList', () => {
     ])
   })
 
+  it('lists an agent that keeps saying it is blocked on you under Needs you, even while it shows as working', () => {
+    const insights = new Map<string, AgentInsight>([['cc-demo', { session: 'cc-demo', agent: 'claude', state: 'working', turnAt: NOW - 60, summaryAt: NOW - 60, summary: 'Blocked on your approval, as before. Allow `Bash(python3 run.py *)` or run `/goal clear`.', artifacts: [], commits: 0 }]])
+    render(<SessionList sessions={ROWS} insights={insights} now={NOW * 1000} active={null} onAttach={vi.fn()} />)
+    const needs = screen.getByRole('group', { name: /^Needs you/ })
+    expect(within(needs).getByRole('button', { name: /^cc-demo/ })).toHaveTextContent('Waiting on you')
+    expect(screen.queryByRole('group', { name: /^Working/ })).toBeNull()
+  })
+
   it('shows the headline from the pane title, without its status glyph', () => {
     renderList()
     const row = screen.getByRole('button', { name: /cc-demo/ })

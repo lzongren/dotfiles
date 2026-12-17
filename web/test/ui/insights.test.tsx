@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentInsight, Artifact, Session } from '../../src/shared/types'
 import {
   artifactName,
+  asksYou,
   changeMark,
   displayTitle,
   isFresh,
@@ -51,6 +52,19 @@ const artifact = (url: string, over: Partial<Artifact> = {}): Artifact => ({
 })
 
 describe('laneOf', () => {
+  it("blocks an agent whose last message says it is waiting on you, even while a goal keeps restarting it, until you answer", () => {
+    const stuck = agent({ state: 'working', turnAt: sec(60), summaryAt: sec(60), askAt: sec(3600), summary: 'Blocked on your approval, as before. Allow `Bash(python3 run.py *)` or run `/goal clear`.' })
+    expect(laneOf(session({}), stuck, sec(0), NOW)).toBe('blocked')
+    expect(asksYou(stuck, NOW)).toBe(true)
+    for (const summary of ['PR 31 is waiting on you: pick (a) or (b).', 'PR 32 still needs your sign-off.', 'Approve Bash(npm test) to go on.', 'Stuck on you for the deploy window.'])
+      expect(asksYou({ ...stuck, summary }, NOW)).toBe(true)
+    expect(asksYou({ ...stuck, askAt: sec(30) }, NOW)).toBe(false)
+    expect(laneOf(session({}), { ...stuck, askAt: sec(30) }, sec(0), NOW)).toBe('working')
+    expect(asksYou({ ...stuck, turnAt: sec(8 * 86400), summaryAt: sec(8 * 86400) }, NOW)).toBe(false)
+    for (const summary of ['You can self-approve up to $10,000.', 'The reviewer approved it; nothing needs doing.', 'Tests pass and the PR is merged.'])
+      expect(asksYou({ ...stuck, summary }, NOW)).toBe(false)
+  })
+
   it('keeps an agent waiting on you blocked whatever you have seen', () => {
     expect(laneOf(session(), agent({ state: 'waiting', since: sec(9) }), sec(0), NOW)).toBe('blocked')
     expect(laneOf(session({ activityEpoch: sec(30 * 86400) }), agent({ state: 'waiting' }), sec(0), NOW)).toBe('blocked')
