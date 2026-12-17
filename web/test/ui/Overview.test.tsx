@@ -273,6 +273,25 @@ describe('Overview selection and seen', () => {
     expect(screen.getByText('older has ended.')).toBeInTheDocument()
   })
 
+  it("reads ages, Idle over a week and the Recent order from the agent's last turn, the same number in card and details", () => {
+    renderOverview({
+      sessions: [...SESSIONS, session('spike', { activityEpoch: sec(60) }), session('spike-b', { activityEpoch: sec(9 * 86400) })],
+      insights: insights([agent('spike', { title: 'Old spike', turnAt: sec(21 * 86400) }), agent('spike-b', { title: 'Fresh spike', turnAt: sec(90) })]),
+      seenAt: () => sec(0),
+    })
+    const parked = screen.getByRole('heading', { name: /Idle over a week/ }).closest('details')!
+    parked.open = true
+    fireEvent(parked, new Event('toggle'))
+    const card = screen.getByRole('button', { name: 'spike' })
+    expect(card.closest('details')).toBe(parked)
+    expect(card.querySelector('.card-age')).toHaveTextContent('21d')
+    fireEvent.click(card)
+    expect(screen.getByRole('article', { name: 'spike details' }).querySelector('.detail-state')).toHaveTextContent('Ready · 21d ago')
+    expect(within(screen.getByRole('region', { name: /Recent/ })).getByRole('button', { name: 'spike-b' }).querySelector('.card-age')).toHaveTextContent('1m')
+    const recent = [...screen.getByRole('region', { name: /Recent/ }).querySelectorAll<HTMLElement>('.card')].map((c) => c.dataset.session)
+    expect(recent.indexOf('spike-b')).toBeLessThan(recent.indexOf('mid'))
+  })
+
   it('holds the layout still while the pointer is over the lanes, then catches up', () => {
     const view = renderOverview()
     const lanes = screen.getByRole('region', { name: /Needs you/ }).parentElement!

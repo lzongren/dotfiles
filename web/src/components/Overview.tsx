@@ -13,7 +13,6 @@ import {
   projectOf,
   rankArtifacts,
   shownArtifacts,
-  sinceOf,
   type Lane,
 } from '../insights'
 import { mmr, rarity, sharedRarest, similarity, topicsOf, words } from '../topics'
@@ -47,7 +46,6 @@ const SECTIONS: Array<{ kind: Exclude<Kind, 'parked'>; title: string; empty: str
 ]
 const KINDS: Kind[] = [...SECTIONS.map((s) => s.kind), 'parked']
 const byChange = (dir: 1 | -1) => (a: Row, b: Row) => dir * (changeMark(a.session, a.insight) - changeMark(b.session, b.insight))
-const byActivity = (a: Row, b: Row) => b.session.activityEpoch - a.session.activityEpoch
 const shelfId = (s: Shelf) => `${s.kind}:${s.key}`
 
 function statusOf(row: Row, now: number): { tone: Tone; label: string; line: string } {
@@ -96,14 +94,14 @@ function layout(rows: Row[]): { shelves: Shelf[]; related: Map<string, string[]>
     (a, b) => Math.max(kin(tok(a).tagged, tok(b).tagged), similarity(tok(a).titled, tok(b).titled, weight)),
   )
   const shelves = (kind: Kind, lane: Lane) =>
-    topicsOf(pick(lane, byActivity), (r) => tok(r).name, corpus, 'Ungrouped').map((t) => ({
+    topicsOf(pick(lane, byChange(-1)), (r) => tok(r).name, corpus, 'Ungrouped').map((t) => ({
       kind,
       key: t.key,
       label: t.label,
       names: names(t.items),
     }))
   const related = new Map<string, string[]>()
-  for (const t of topicsOf([...rows].sort(byActivity), (r) => tok(r).name, corpus)) {
+  for (const t of topicsOf([...rows].sort(byChange(-1)), (r) => tok(r).name, corpus)) {
     if (t.key) for (const r of t.items) related.set(r.session.name, names(t.items.filter((o) => o !== r)).slice(0, RELATED))
   }
   return {
@@ -169,7 +167,7 @@ function Card({
       </span>
     </>
   )
-  const age = <span className="card-age">{ago(now, sinceOf(row.session, row.insight, row.lane))}</span>
+  const age = <span className="card-age">{ago(now, changeMark(row.session, row.insight))}</span>
   const verb = verbOf(status.tone, insight)
   const hidden = <span id={`${id}-state`} className="visually-hidden">{status.label}</span>
   if (dense) {
@@ -441,7 +439,7 @@ function Detail({
                   <span className="card-name">
                     <Name name={r.session.name} />
                   </span>
-                  <span className="card-age">{ago(now, r.session.activityEpoch)}</span>
+                  <span className="card-age">{ago(now, changeMark(r.session, r.insight))}</span>
                 </button>
               </li>
             ))}

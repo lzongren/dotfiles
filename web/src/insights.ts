@@ -12,10 +12,6 @@ export function changeMark(session: Session, insight: AgentInsight | undefined):
   return insight.turnAt ?? insight.since ?? session.activityEpoch
 }
 
-export function sinceOf(session: Session, insight: AgentInsight | undefined, lane: Lane): number {
-  return lane === 'recent' || lane === 'parked' ? session.activityEpoch : changeMark(session, insight)
-}
-
 export function heardAt(session: Session, insight: AgentInsight | undefined): number {
   return Math.max(session.activityEpoch, changeMark(session, insight))
 }
@@ -37,7 +33,7 @@ export function asksYou(insight: AgentInsight | undefined, nowMs: number): boole
 export function laneOf(session: Session, insight: AgentInsight | undefined, seenAt: number, nowMs: number): Lane {
   if (insight?.state === 'waiting' || asksYou(insight, nowMs)) return 'blocked'
   if (insight?.state === 'working') return 'working'
-  if (Math.floor(nowMs / 1000) - session.activityEpoch >= PARK_AFTER) return 'parked'
+  if (Math.floor(nowMs / 1000) - changeMark(session, insight) >= PARK_AFTER) return 'parked'
   if (insight?.state === 'error') return 'blocked'
   if (!isFresh(session, insight, seenAt)) return 'recent'
   return insight?.state === 'ready' ? 'ready' : 'blocked'

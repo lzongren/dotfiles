@@ -1,6 +1,6 @@
 import { useId, useReducer, useRef, useState } from 'react'
 import type { AgentInsight, Session } from '../shared/types'
-import { changeMark, displayTitle, heardAt, isFresh, laneOf, sinceOf, type Lane } from '../insights'
+import { changeMark, displayTitle, heardAt, isFresh, laneOf, type Lane } from '../insights'
 import { ago } from '../time'
 import { Icon, StateIcon, toneOf, type Tone } from './Icon'
 
@@ -96,8 +96,8 @@ export function SessionList({
     blocked: (a, b) => mark(a) - mark(b),
     working: (a, b) => mark(a) - mark(b),
     ready: (a, b) => mark(b) - mark(a),
-    recent: (a, b) => b.activityEpoch - a.activityEpoch,
-    parked: (a, b) => b.activityEpoch - a.activityEpoch,
+    recent: (a, b) => mark(b) - mark(a),
+    parked: (a, b) => mark(b) - mark(a),
   }
   const live = new Map(
     GROUPS.map(({ lane }) => [
@@ -119,7 +119,7 @@ export function SessionList({
           ...(live.get(lane) ?? []).filter((n) => !placedNames.has(n)),
         ]
       : (live.get(lane) ?? [])
-  const stored = sessions.filter((s) => archived.has(s.name)).sort((a, b) => b.activityEpoch - a.activityEpoch).map((s) => s.name)
+  const stored = sessions.filter((s) => archived.has(s.name)).sort((a, b) => mark(b) - mark(a)).map((s) => s.name)
   const needing = stored.filter((n) => lanes.get(n) === 'blocked').length
   const ringing = sessions
     .filter((s) => s.bell && !archived.has(s.name))
@@ -136,7 +136,7 @@ export function SessionList({
     const why = whyOf(tone, insight)
     const verb = verbOf(tone, insight)
     const bell = s.bell && tone !== 'bell'
-    const age = <span className="session-idle">{tone === 'quiet' ? `quiet ${ago(now, heardAt(s, insight))}` : ago(now, sinceOf(s, insight, lanes.get(s.name) ?? 'recent'))}</span>
+    const age = <span className="session-idle">{tone === 'quiet' ? `quiet ${ago(now, heardAt(s, insight))}` : ago(now, changeMark(s, insight))}</span>
     return (
       <li key={s.name} className={restore ? 'session-stored' : undefined}>
         <button

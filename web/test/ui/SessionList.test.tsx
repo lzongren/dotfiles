@@ -207,6 +207,27 @@ describe('SessionList', () => {
     expect(calm.querySelector('.session-title')).toHaveTextContent('Tidy the docs')
   })
 
+  it("ages, parks and orders rows by the agent's last turn, not by tmux redrawing the pane", () => {
+    const turn = (name: string, ago: number): [string, AgentInsight] => [name, { session: name, agent: 'claude', state: 'ready', turnAt: NOW - ago, artifacts: [], commits: 0 }]
+    const insights = new Map([turn('spike', 21 * 86400), turn('live', 120), turn('mid', 600)])
+    const sessions = [
+      session({ name: 'spike', cmd: 'claude', activityEpoch: NOW - 60 }),
+      session({ name: 'live', cmd: 'claude', activityEpoch: NOW - 3 * 86400 }),
+      session({ name: 'mid', cmd: 'claude', activityEpoch: NOW - 30 }),
+      session({ name: 'sh', activityEpoch: NOW - 300 }),
+    ]
+    render(<SessionList sessions={sessions} insights={insights} now={NOW * 1000} seenAt={() => NOW} active={null} onAttach={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: /Idle over a week/ }))
+    const idle = within(screen.getByRole('group', { name: /Idle over a week 1/ }))
+    expect(idle.getByRole('button', { name: /^spike/ }).querySelector('.session-idle')).toHaveTextContent('21d')
+    const recent = within(screen.getByRole('group', { name: /^Recent/ })).getAllByRole('button')
+    expect(recent.map((r) => [r.querySelector('.session-name')?.textContent, r.querySelector('.session-idle')?.textContent])).toEqual([
+      ['live', '2m'],
+      ['sh', '5m'],
+      ['mid', '10m'],
+    ])
+  })
+
   it('keeps a row in its section while held so nothing moves under the pointer, then moves it', () => {
     const working = new Map<string, AgentInsight>([['b', { session: 'b', agent: 'claude', artifacts: [], commits: 0, state: 'working', since: NOW - 60 }]])
     const sessions = [session({ name: 'a', activityEpoch: NOW - 10 }), session({ name: 'b', cmd: 'claude' }), session({ name: 'c', activityEpoch: NOW - 50 })]

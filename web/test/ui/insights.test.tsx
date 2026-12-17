@@ -102,6 +102,13 @@ describe('laneOf', () => {
     expect(laneOf(old, agent({ state: 'error', since: sec(8 * 86400) }), 0, NOW)).toBe('parked')
   })
 
+  it("parks on the agent's last turn, and on tmux activity only when the probe has no turn", () => {
+    const redrawn = session({ activityEpoch: sec(60) })
+    expect(laneOf(redrawn, agent({ turnAt: sec(21 * 86400) }), sec(0), NOW)).toBe('parked')
+    expect(laneOf(session({ activityEpoch: sec(8 * 86400) }), agent({ turnAt: sec(60) }), sec(0), NOW)).toBe('recent')
+    expect(laneOf(redrawn, undefined, 0, NOW)).toBe('recent')
+  })
+
   it('lets a ringing shell ask for you until you have seen it', () => {
     expect(laneOf(session({ cmd: 'zsh', bell: true, activityEpoch: sec(30) }), undefined, sec(60), NOW)).toBe('blocked')
     expect(laneOf(session({ cmd: 'zsh', bell: true, activityEpoch: sec(30) }), undefined, sec(10), NOW)).toBe('recent')
