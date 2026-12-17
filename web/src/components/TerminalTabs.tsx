@@ -443,7 +443,14 @@ export function TerminalTabs({
                 ) : undefined
               }
               focusSignal={tab === active ? focusSignal : 0}
-              lead={lead ? <span className="terminal-lead">{lead}</span> : undefined}
+              lead={
+                lead ? (
+                  <span className="terminal-lead">
+                    {insight?.summary && insight.summaryAt ? `${ago(now, insight.summaryAt)} ago · ` : ''}
+                    {lead}
+                  </span>
+                ) : undefined
+              }
               reconnectSignal={reconnectSignal}
               tools={[
                 insight ? (
