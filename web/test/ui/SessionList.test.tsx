@@ -64,6 +64,22 @@ describe('SessionList', () => {
     expect(onArchive).toHaveBeenLastCalledWith('old', false)
   })
 
+  it('restores an archived row from its own Restore button without a right-click', () => {
+    const onArchive = vi.fn()
+    const onAttach = vi.fn()
+    render(<SessionList sessions={ROWS} now={NOW * 1000} active={null} onAttach={onAttach} archived={new Set(['old'])} onArchive={onArchive} />)
+    expect(screen.queryByRole('button', { name: 'Restore old' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /^Archived 1/ }))
+    const restore = within(screen.getByRole('group', { name: /^Archived 1/ })).getByRole('button', { name: 'Restore old' })
+    expect(restore).toHaveTextContent('Restore')
+    restore.focus()
+    expect(restore).toHaveFocus()
+    fireEvent.click(restore)
+    expect(onArchive).toHaveBeenCalledWith('old', false)
+    expect(onAttach).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: 'Restore cc-demo' })).toBeNull()
+  })
+
   it('closes the right-click menu on Escape without archiving', () => {
     const onArchive = vi.fn()
     render(<SessionList sessions={ROWS} now={NOW * 1000} active={null} onAttach={vi.fn()} archived={new Set()} onArchive={onArchive} />)

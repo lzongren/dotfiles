@@ -126,7 +126,7 @@ export function SessionList({
     .map((s) => s.name)
     .sort()
 
-  const row = (name: string) => {
+  const row = (name: string, restore = false) => {
     const s = byName.get(name)
     if (!s) return null
     const insight = insights.get(s.name)
@@ -138,7 +138,7 @@ export function SessionList({
     const bell = s.bell && tone !== 'bell'
     const age = <span className="session-idle">{tone === 'quiet' ? `quiet ${ago(now, heardAt(s, insight))}` : ago(now, sinceOf(s, insight, lanes.get(s.name) ?? 'recent'))}</span>
     return (
-      <li key={s.name}>
+      <li key={s.name} className={restore ? 'session-stored' : undefined}>
         <button
           type="button"
           className="session"
@@ -196,6 +196,11 @@ export function SessionList({
             {s.attached ? ', attached' : ''}, {info.text}
           </span>
         </button>
+        {restore && onArchive ? (
+          <button type="button" className="session-restore" aria-label={`Restore ${s.name}`} onClick={() => onArchive(s.name, false)}>
+            Restore
+          </button>
+        ) : null}
       </li>
     )
   }
@@ -242,7 +247,7 @@ export function SessionList({
               )}
             </h2>
             {names.some((n) => open || n === active) ? (
-              <ul className="session-list">{(open ? names : names.filter((n) => n === active)).map(row)}</ul>
+              <ul className="session-list">{(open ? names : names.filter((n) => n === active)).map((n) => row(n))}</ul>
             ) : null}
           </div>
         )
@@ -256,7 +261,7 @@ export function SessionList({
               {needing ? <span className="session-count-alert">{` · ${needing} need${needing === 1 ? 's' : ''} you`}</span> : null}
             </button>
           </h2>
-          {archiveOpen ? <ul className="session-list">{stored.map(row)}</ul> : null}
+          {archiveOpen ? <ul className="session-list">{stored.map((n) => row(n, true))}</ul> : null}
         </div>
       ) : null}
       {menu && onArchive ? (

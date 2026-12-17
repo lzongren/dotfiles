@@ -358,6 +358,7 @@ export function App() {
             visible={activeTab === null}
             onOpen={openTerminal}
             onSeen={seen}
+            onArchive={(name) => setArchived(name, true)}
             onDock={openBeside}
           />
         </div>

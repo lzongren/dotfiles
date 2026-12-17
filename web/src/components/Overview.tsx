@@ -318,6 +318,7 @@ function Detail({
   related,
   onOpen,
   onSeen,
+  onArchive,
   onPick,
   onRelated,
 }: {
@@ -326,6 +327,7 @@ function Detail({
   related: Row[]
   onOpen: () => void
   onSeen: () => void
+  onArchive?: () => void
   onPick: (file: FileRef) => void
   onRelated: (name: string) => void
 }) {
@@ -359,6 +361,20 @@ function Detail({
               <Icon name="eye" />
               Mark seen
               <kbd aria-hidden="true">e</kbd>
+            </button>
+          ) : null}
+          {onArchive ? (
+            <button
+              type="button"
+              title="Archive (#)"
+              aria-label={`Archive ${session.name}`}
+              onClick={(event) => {
+                if (event.detail <= 1) onArchive()
+              }}
+            >
+              <Icon name="archive" />
+              Archive
+              <kbd aria-hidden="true">#</kbd>
             </button>
           ) : null}
         </div>
@@ -455,6 +471,7 @@ export function Overview({
   visible = true,
   onOpen,
   onSeen,
+  onArchive,
   onDock,
 }: {
   sessions: Session[]
@@ -464,6 +481,7 @@ export function Overview({
   visible?: boolean
   onOpen: (name: string) => void
   onSeen: (names: string[]) => void
+  onArchive?: (name: string) => void
   onDock?: (file: FileRef) => void
 }) {
   const id = useId()
@@ -471,6 +489,7 @@ export function Overview({
   const [parkedOpen, setParkedOpen] = useState(false)
   const [opened, setOpened] = useState<Set<string>>(() => new Set())
   const [preview, setPreview] = useState<FileRef | null>(null)
+  const [notice, setNotice] = useState('')
   const [, rerender] = useReducer((n: number) => n + 1, 0)
   const lanesRef = useRef<HTMLDivElement | null>(null)
   const detailRef = useRef<HTMLElement | null>(null)
@@ -510,6 +529,15 @@ export function Overview({
     const card = lanesRef.current?.querySelector<HTMLElement>(`.card[data-session="${CSS.escape(name)}"]`)
     card?.focus({ preventScroll: true })
     card?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }
+  const archive = (name: string) => {
+    if (!onArchive) return
+    const index = order.indexOf(name)
+    const next = index < 0 ? null : (order[index + 1] ?? order[index - 1] ?? null)
+    onArchive(name)
+    setNotice(`Archived ${name}. Restore it from Archived in the sidebar.`)
+    refocus.current = next
+    setSelected(next)
   }
   useEffect(() => {
     if (refocus.current === null) return
@@ -552,6 +580,8 @@ export function Overview({
     } else if (event.key === 'e' && target) {
       refocus.current = target.session.name
       onSeen([target.session.name])
+    } else if (event.key === '#' && target && onArchive) {
+      archive(target.session.name)
     } else {
       return
     }
@@ -685,6 +715,7 @@ export function Overview({
             now={now}
             onOpen={() => onOpen(current.session.name)}
             onSeen={() => onSeen([current.session.name])}
+            onArchive={onArchive ? () => archive(current.session.name) : undefined}
             onPick={setPreview}
             related={(related.get(current.session.name) ?? []).flatMap((n) => rows.get(n) ?? [])}
             onRelated={(name) => {
@@ -717,11 +748,16 @@ export function Overview({
               <span className="keys">
                 <kbd>←</kbd>/<kbd>→</kbd>
               </span>{' '}
-              move, <kbd>Enter</kbd> opens, <kbd>e</kbd> marks seen.
+              move, <kbd>Enter</kbd> opens, <kbd>e</kbd> marks seen, <kbd>#</kbd> archives.
             </p>
           </div>
         )}
       </aside>
+      {onArchive ? (
+        <p className="visually-hidden" role="status">
+          {notice}
+        </p>
+      ) : null}
       {preview ? (
         <FilePreview
           key={`${preview.session}${preview.path}`}

@@ -387,6 +387,35 @@ describe('Overview details', () => {
     fireEvent(parked, new Event('toggle'))
     expect(screen.getByRole('button', { name: 'billing-old' })).toHaveAccessibleDescription(/Old ledger/)
   })
+  it('archives the selected session from its details, selects the next tile, and says where to restore it', () => {
+    const onArchive = vi.fn()
+    const view = renderOverview({ onArchive })
+    const order = [...document.querySelectorAll<HTMLElement>('.card')].map((c) => c.dataset.session)
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn' }))
+    const archive = within(screen.getByRole('article', { name: 'newer details' })).getByRole('button', { name: 'Archive newer' })
+    expect(archive).toHaveAttribute('title', 'Archive (#)')
+    fireEvent.click(archive)
+    expect(onArchive).toHaveBeenCalledWith('newer')
+    view.rerender({ sessions: SESSIONS.filter((s) => s.name !== 'newer') })
+    const next = order[order.indexOf('newer') + 1]
+    expect(screen.getByRole('article', { name: `${next} details` })).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Archived newer. Restore it from Archived in the sidebar.')
+  })
+
+  it('selects the previous tile after archiving the last one, and nothing after archiving the only one', () => {
+    const onArchive = vi.fn()
+    const two = [session('alpha'), session('beta', { activityEpoch: sec(30) })]
+    const view = renderOverview({ onArchive, sessions: two, insights: new Map() })
+    const [first, last] = [...document.querySelectorAll<HTMLElement>('.card')].map((c) => c.dataset.session!)
+    fireEvent.click(document.querySelector(`.card[data-session="${last}"]`)!)
+    fireEvent.click(screen.getByRole('button', { name: `Archive ${last}` }))
+    view.rerender({ sessions: two.filter((s) => s.name !== last) })
+    expect(screen.getByRole('article', { name: `${first} details` })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: `Archive ${first}` }))
+    view.rerender({ sessions: [] })
+    expect(screen.queryByRole('article')).toBeNull()
+    expect(screen.queryByText(/has ended/)).toBeNull()
+  })
 })
 
 describe('Overview keyboard', () => {
@@ -476,5 +505,37 @@ describe('Overview keyboard', () => {
     fireEvent.keyDown(document.body, { key: 'j' })
     expect(screen.getByRole('button', { name: 'Newer turn', hidden: true })).toHaveAttribute('aria-pressed', 'true')
     input.remove()
+  })
+
+  it('archives the focused tile or the selection with #, and names the key in the hint', () => {
+    const onArchive = vi.fn()
+    renderOverview({ onArchive })
+    expect(screen.getByText(/marks seen/).closest('.hint')).toHaveTextContent('# archives')
+    const older = screen.getByRole('button', { name: 'Older turn' })
+    older.focus()
+    fireEvent.keyDown(older, { key: '#', shiftKey: true })
+    expect(onArchive).toHaveBeenCalledWith('older')
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn' }))
+    fireEvent.keyDown(document.body, { key: '#', shiftKey: true })
+    expect(onArchive).toHaveBeenLastCalledWith('newer')
+  })
+
+  it('never archives with # from a text field, the notes, or a terminal', () => {
+    const onArchive = vi.fn()
+    renderOverview({ onArchive })
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn' }))
+    const input = document.createElement('input')
+    const notes = document.createElement('textarea')
+    const terminals = document.createElement('div')
+    terminals.className = 'terminals'
+    const term = document.createElement('div')
+    term.tabIndex = 0
+    terminals.append(term)
+    document.body.append(input, notes, terminals)
+    for (const el of [input, notes, term]) fireEvent.keyDown(el, { key: '#', shiftKey: true })
+    expect(onArchive).not.toHaveBeenCalled()
+    input.remove()
+    notes.remove()
+    terminals.remove()
   })
 })
