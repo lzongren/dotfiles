@@ -823,7 +823,7 @@ kbd {
   white-space: nowrap;
 }
 
-.session[data-tone='error'] .session-chip {
+:is(.session, .tile)[data-tone='error'] .session-chip {
   background: var(--danger);
 }
 
@@ -831,7 +831,7 @@ kbd {
   content: ' ·';
 }
 
-.session-chip .session-idle {
+.session-chip :is(.session-idle, .card-age) {
   color: inherit;
   font-weight: 500;
 }
@@ -1193,6 +1193,18 @@ kbd {
 
 .tab-word[data-tone='error'] {
   color: var(--danger);
+}
+
+.tab-word:is([data-tone='waiting'], [data-tone='bell'], [data-tone='error']) {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bell);
+  color: var(--bg);
+  line-height: 18px;
+}
+
+.tab-word[data-tone='error'] {
+  background: var(--danger);
 }
 
 .tab-word[data-tone='fresh'] {
@@ -1749,10 +1761,12 @@ kbd {
 
 .tile:is([data-tone='waiting'], [data-tone='bell']) {
   --edge: var(--bell);
+  --tint: var(--bell-bg);
 }
 
 .tile[data-tone='error'] {
   --edge: var(--danger);
+  --tint: var(--danger-bg);
 }
 
 .card {
@@ -1778,15 +1792,9 @@ kbd {
   padding: 16px 20px;
 }
 
-.tile:is([data-tone='waiting'], [data-tone='bell'], [data-tone='error']) > .card:not(.card-row)::before {
-  content: '';
-  position: absolute;
-  top: 12px;
-  bottom: 12px;
-  left: 0;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--edge);
+.tile:is([data-tone='waiting'], [data-tone='bell'], [data-tone='error']) > .card:not(.card-row) {
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--edge) 45%, transparent);
 }
 
 .card:hover {
@@ -1799,7 +1807,8 @@ kbd {
 }
 
 .tile:is([data-tone='waiting'], [data-tone='bell'], [data-tone='error']) > .card[aria-pressed='true'] {
-  background: var(--tile);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .card:focus-visible {
@@ -1944,7 +1953,7 @@ kbd {
   pointer-events: auto;
 }
 
-.tile:is(:hover, :focus-within) .card:not(.card-row) .card-age {
+.tile:is(:hover, :focus-within) .card:not(.card-row) :is(.card-age, .session-chip) {
   visibility: hidden;
 }
 

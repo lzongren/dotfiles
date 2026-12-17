@@ -47,7 +47,7 @@ function whyOf(tone: Tone, insight: AgentInsight | undefined): string {
   return ''
 }
 
-function verbOf(tone: Tone, insight: AgentInsight | undefined): string {
+export function verbOf(tone: Tone, insight: AgentInsight | undefined): string {
   const asked = insight?.waitingFor ?? ''
   if (tone === 'waiting') return /^permission/i.test(asked) ? 'Approve' : /^question/i.test(asked) ? 'Answer' : 'Reply'
   if (tone === 'error') return 'Fix'

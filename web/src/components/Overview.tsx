@@ -18,7 +18,7 @@ import {
 } from '../insights'
 import { mmr, rarity, sharedRarest, similarity, topicsOf, words } from '../topics'
 import { ago } from '../time'
-import { headline, Name } from './SessionList'
+import { headline, Name, verbOf } from './SessionList'
 import { FileList, FilePreview, type FileRef } from './FilePreview'
 import { Icon, StateIcon, toneOf, type Tone } from './Icon'
 
@@ -170,6 +170,7 @@ function Card({
     </>
   )
   const age = <span className="card-age">{ago(now, sinceOf(row.session, row.insight, row.lane))}</span>
+  const verb = verbOf(status.tone, insight)
   const hidden = <span id={`${id}-state`} className="visually-hidden">{status.label}</span>
   if (dense) {
     return (
@@ -209,7 +210,16 @@ function Card({
       >
         <span className="card-head">
           {head}
-          {age}
+          {verb ? (
+            <span className="session-chip">
+              <span className="session-verb" aria-hidden="true">
+                {verb}
+              </span>
+              {age}
+            </span>
+          ) : (
+            age
+          )}
         </span>
         {status.line ? (
           <span id={`${id}-state`} className="card-status">

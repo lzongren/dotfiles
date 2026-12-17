@@ -199,6 +199,8 @@ describe('Overview sections', () => {
     expect(screen.getByRole('button', { name: 'Stuck one' })).toHaveTextContent('Quiet for 20m')
     expect(screen.getByRole('button', { name: 'Blocked longest' })).toHaveTextContent('Waiting on you: permission prompt')
     expect(screen.getByRole('button', { name: 'Failed one' })).toHaveTextContent('Error: rate_limit')
+    const chip = (name: string) => screen.getByRole('button', { name }).querySelector('.session-chip')?.textContent ?? null
+    expect([chip('Blocked longest'), chip('Failed one'), chip('Stuck one'), chip('Busy one')]).toEqual(['Approve15m', 'Fix50s', null, null])
   })
 
   it('opens or marks a tile seen from its hover actions without adding tab stops', () => {
