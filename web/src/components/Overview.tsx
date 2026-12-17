@@ -580,7 +580,7 @@ export function Overview({
     } else if (event.key === 'e' && target) {
       refocus.current = target.session.name
       onSeen([target.session.name])
-    } else if (event.key === '#' && target && onArchive) {
+    } else if (event.key === '#' && !event.repeat && target && onArchive) {
       archive(target.session.name)
     } else {
       return

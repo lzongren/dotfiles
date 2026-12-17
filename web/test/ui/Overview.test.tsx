@@ -520,6 +520,17 @@ describe('Overview keyboard', () => {
     expect(onArchive).toHaveBeenLastCalledWith('newer')
   })
 
+  it('archives one session per # press, however long the key is held', () => {
+    const onArchive = vi.fn()
+    const view = renderOverview({ onArchive })
+    const first = document.querySelector<HTMLElement>('.card')!
+    first.focus()
+    fireEvent.keyDown(first, { key: '#', shiftKey: true })
+    view.rerender({ sessions: SESSIONS.filter((s) => s.name !== first.dataset.session) })
+    for (let i = 0; i < 3; i++) fireEvent.keyDown(document.activeElement ?? document.body, { key: '#', shiftKey: true, repeat: true })
+    expect(onArchive.mock.calls).toEqual([[first.dataset.session]])
+  })
+
   it('never archives with # from a text field, the notes, or a terminal', () => {
     const onArchive = vi.fn()
     renderOverview({ onArchive })
