@@ -30,6 +30,8 @@
   --grad-a: #d2a8ff;
   --grad-b: #8cb4ff;
   --grad-c: #56d4dd;
+  --working: #56d4dd;
+  --fresh: #56d364;
   --line-1: color-mix(in srgb, var(--text) 10%, transparent);
   --line-2: color-mix(in srgb, var(--text) 18%, transparent);
   --s-frame: light-dark(var(--surface), var(--bg));
@@ -101,11 +103,11 @@ button {
 }
 
 .state-icon[data-tone='fresh'] {
-  color: var(--accent);
+  color: var(--fresh);
 }
 
 .state-icon[data-tone='working'] {
-  color: var(--hl-type);
+  color: var(--working);
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -734,8 +736,13 @@ kbd {
   color: var(--danger);
 }
 
-.session[aria-current='true'] {
-  background: var(--selected);
+.session[aria-current='true']:not([data-tone='waiting'], [data-tone='bell'], [data-tone='error']) {
+  background-color: var(--selected);
+}
+
+.session[aria-current='true']:is([data-tone='waiting'], [data-tone='bell'], [data-tone='error']),
+.session[aria-current='true']:is([data-tone='waiting'], [data-tone='bell'], [data-tone='error']):hover {
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .session:is([data-tone='fresh'], [data-tone='waiting'], [data-tone='bell'], [data-tone='error']) .session-name {
@@ -1126,7 +1133,7 @@ kbd {
 }
 
 .tab-word[data-tone='fresh'] {
-  color: var(--accent);
+  color: var(--fresh);
 }
 
 .tab:has(.tab-word:not([data-tone='quiet'])) button[role='tab'] {
@@ -1728,6 +1735,10 @@ kbd {
   border-color: var(--accent);
 }
 
+.tile:is([data-tone='waiting'], [data-tone='bell'], [data-tone='error']) > .card[aria-pressed='true'] {
+  background: var(--tile);
+}
+
 .card:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -1975,7 +1986,7 @@ kbd {
 
 .detail-state[data-tone='error'] {
   border-color: var(--danger);
-  background: none;
+  background: var(--danger-bg);
   color: var(--danger);
 }
 

@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import type { AgentInsight, Session } from '../shared/types'
 import { asksYou, heardAt, QUIET_AFTER } from '../insights'
 
@@ -54,17 +54,9 @@ export function Gradient({ id }: { id: string }) {
 }
 
 export function StateIcon({ tone }: { tone: Tone }) {
-  const grad = useId()
   return (
     <svg className="state-icon" data-tone={tone} viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-      {tone === 'fresh' ? (
-        <>
-          <Gradient id={grad} />
-          <circle cx="8" cy="8" r="4" fill={`url(#${grad}) currentColor`} />
-        </>
-      ) : (
-        GLYPHS[tone]
-      )}
+      {tone === 'fresh' ? <circle cx="8" cy="8" r="4" fill="currentColor" /> : GLYPHS[tone]}
     </svg>
   )
 }
