@@ -531,6 +531,26 @@ describe('Overview keyboard', () => {
     expect(onArchive.mock.calls).toEqual([[first.dataset.session]])
   })
 
+  it('archives with # only from a tile, the page, or the details pane, never from the sidebar or a hidden Overview', () => {
+    const onArchive = vi.fn()
+    const view = renderOverview({ onArchive })
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn' }))
+    const nav = document.createElement('nav')
+    const row = document.createElement('button')
+    nav.append(row)
+    document.body.append(nav)
+    row.focus()
+    fireEvent.keyDown(row, { key: '#', shiftKey: true })
+    expect(onArchive).not.toHaveBeenCalled()
+    nav.remove()
+    fireEvent.keyDown(screen.getByRole('complementary', { name: 'session details' }), { key: '#', shiftKey: true })
+    expect(onArchive).toHaveBeenCalledWith('newer')
+    onArchive.mockClear()
+    view.rerender({ visible: false })
+    fireEvent.keyDown(document.body, { key: '#', shiftKey: true })
+    expect(onArchive).not.toHaveBeenCalled()
+  })
+
   it('never archives with # from a text field, the notes, or a terminal', () => {
     const onArchive = vi.fn()
     renderOverview({ onArchive })

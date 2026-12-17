@@ -581,6 +581,7 @@ export function Overview({
       refocus.current = target.session.name
       onSeen([target.session.name])
     } else if (event.key === '#' && !event.repeat && target && onArchive) {
+      if (!onCard && event.target !== document.body && !(event.target instanceof Node && detailRef.current?.contains(event.target))) return
       archive(target.session.name)
     } else {
       return
