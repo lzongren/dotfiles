@@ -328,6 +328,23 @@ describe('App', () => {
     expect(screen.getByRole('region', { name: 'overview' })).toHaveTextContent('Fix flaky retry test')
   })
 
+  it('closes the terminal tab of a session you archive', async () => {
+    const waiting: AgentInsight = { session: 'cc-demo', agent: 'claude', state: 'waiting', title: 'Fix flaky retry test', artifacts: [], commits: 0 }
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [waiting] }))
+    render(<App />)
+    await flush()
+    fireEvent.click(sidebar().getByRole('button', { name: /cc-demo/ }))
+    fireEvent.click(sidebar().getByRole('button', { name: /api/ }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Overview' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Fix flaky retry test' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Archive cc-demo' }))
+    await flush()
+    expect(screen.queryByRole('tab', { name: 'cc-demo' })).toBeNull()
+    expect(screen.getByRole('tab', { name: 'api' })).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'overview' })).toBeVisible()
+  })
+
   it('brings an archived session back with Undo in the details pane', async () => {
     const waiting: AgentInsight = { session: 'cc-demo', agent: 'claude', state: 'waiting', title: 'Fix flaky retry test', artifacts: [], commits: 0 }
     fetchMock.mockImplementation(async () => response(okBody(ROWS)))

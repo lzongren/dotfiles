@@ -236,6 +236,7 @@ export function App() {
     if (on) next[`${host}:${name}`] = Date.now()
     else delete next[`${host}:${name}`]
     setArchive(next)
+    if (on) closeTerminal(name)
     try {
       localStorage.setItem(ARCHIVE_KEY, JSON.stringify(next))
     } catch {
