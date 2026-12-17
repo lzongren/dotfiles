@@ -552,6 +552,18 @@ describe('Overview keyboard', () => {
     expect(onArchive.mock.calls).toEqual([[first], [last], [first]])
   })
 
+  it('archives with # on layouts that type it with Option, and never with Cmd or Ctrl', () => {
+    const onArchive = vi.fn()
+    renderOverview({ onArchive })
+    const older = screen.getByRole('button', { name: 'Older turn' })
+    older.focus()
+    fireEvent.keyDown(older, { key: '#', metaKey: true })
+    fireEvent.keyDown(older, { key: '#', ctrlKey: true })
+    expect(onArchive).not.toHaveBeenCalled()
+    fireEvent.keyDown(older, { key: '#', altKey: true })
+    expect(onArchive).toHaveBeenCalledWith('older')
+  })
+
   it('archives one session per # press, however long the key is held', () => {
     const onArchive = vi.fn()
     const view = renderOverview({ onArchive })

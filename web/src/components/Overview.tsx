@@ -583,7 +583,7 @@ export function Overview({
   }, [visible, currentName, currentFresh, onSeen])
 
   keys.current = (event: KeyboardEvent) => {
-    if (!visible || event.metaKey || event.ctrlKey || event.altKey || ignoredTarget(event.target)) return
+    if (!visible || event.metaKey || event.ctrlKey || (event.altKey && event.key !== '#') || ignoredTarget(event.target)) return
     const focused = event.target instanceof Element ? event.target.closest<HTMLElement>('.card') : null
     const onCard = focused !== null
     const from = focused?.dataset.session ?? selected
