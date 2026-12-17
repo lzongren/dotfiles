@@ -679,7 +679,7 @@ kbd {
 
 .session-group[data-lane='blocked']:has(.session-list) .session-count {
   background: var(--bell);
-  color: var(--bg);
+  color: var(--on-bell);
 }
 
 .session-count-alert {
@@ -820,7 +820,7 @@ kbd {
   padding: 0 8px;
   border-radius: 999px;
   background: var(--bell);
-  color: var(--bg);
+  color: var(--on-bell);
   font-size: 12px;
   font-weight: 600;
   line-height: 20px;
@@ -829,6 +829,7 @@ kbd {
 
 :is(.session, .tile)[data-tone='error'] .session-chip {
   background: var(--danger);
+  color: var(--on-danger);
 }
 
 .session-verb::after {
@@ -1203,12 +1204,13 @@ kbd {
   padding: 0 6px;
   border-radius: 999px;
   background: var(--bell);
-  color: var(--bg);
+  color: var(--on-bell);
   line-height: 18px;
 }
 
 .tab-word[data-tone='error'] {
   background: var(--danger);
+  color: var(--on-danger);
 }
 
 .tab-word[data-tone='fresh'] {
@@ -1932,7 +1934,7 @@ kbd {
 .meter > span {
   display: block;
   height: 100%;
-  background: var(--hl-string);
+  background: var(--working);
 }
 
 .pill {
@@ -2155,7 +2157,7 @@ details.fact[open] > summary {
 }
 
 .fact progress {
-  accent-color: var(--hl-string);
+  accent-color: var(--working);
   vertical-align: middle;
 }
 
