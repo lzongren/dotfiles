@@ -749,6 +749,15 @@ kbd {
   color: var(--danger);
 }
 
+.session-why-title {
+  color: var(--dim);
+  font-weight: 400;
+}
+
+.session-why-title::before {
+  content: ' · ';
+}
+
 .session[aria-current='true']:not([data-tone='waiting'], [data-tone='bell'], [data-tone='error']) {
   background-color: var(--selected);
 }

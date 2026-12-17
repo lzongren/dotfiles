@@ -50,7 +50,7 @@ function whyOf(tone: Tone, insight: AgentInsight | undefined): string {
 function verbOf(tone: Tone, insight: AgentInsight | undefined): string {
   const asked = insight?.waitingFor ?? ''
   if (tone === 'waiting') return /^permission/i.test(asked) ? 'Approve' : /^question/i.test(asked) ? 'Answer' : 'Reply'
-  if (tone === 'error') return 'Check'
+  if (tone === 'error') return 'Fix'
   if (tone === 'bell') return 'Look'
   return ''
 }
@@ -145,7 +145,7 @@ export function SessionList({
           data-tone={tone}
           aria-current={s.name === active ? 'true' : undefined}
           aria-disabled={s.attachable ? undefined : 'true'}
-          title={s.attachable ? [s.name, info.text, s.path, s.attached ? `attached in ${s.clients > 1 ? `${s.clients} terminals` : 'a terminal'}` : ''].filter(Boolean).join('\n') : 'this name cannot be used from the web'}
+          title={s.attachable ? [s.name, why, info.text, s.path, s.attached ? `attached in ${s.clients > 1 ? `${s.clients} terminals` : 'a terminal'}` : ''].filter(Boolean).join('\n') : 'this name cannot be used from the web'}
           onClick={() => {
             if (s.attachable) onAttach(s.name)
           }}
@@ -180,7 +180,16 @@ export function SessionList({
           ) : (
             age
           )}
-          {why ? <span className="session-why">{why}</span> : null}
+          {why ? (
+            <span className="session-why">
+              {why}
+              {info.live ? (
+                <span className="session-why-title" aria-hidden="true">
+                  {info.text}
+                </span>
+              ) : null}
+            </span>
+          ) : null}
           <span className="visually-hidden">
             {STATES[tone] && !why ? `, ${STATES[tone]}` : ''}
             {bell ? ', bell' : ''}

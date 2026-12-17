@@ -171,7 +171,7 @@ describe('SessionList', () => {
   it('gives each row that needs you a chip with what to do and how long it has waited, and keeps calm rows to one line with their title', () => {
     const agent = (name: string, over: Partial<AgentInsight>): [string, AgentInsight] => [name, { session: name, agent: 'claude', artifacts: [], commits: 0, state: 'ready', ...over }]
     const insights = new Map<string, AgentInsight>([
-      agent('ask', { state: 'waiting', since: NOW - 600, waitingFor: 'question' }),
+      agent('ask', { state: 'waiting', since: NOW - 600, waitingFor: 'question', title: 'Pick a baseline' }),
       agent('perm', { state: 'waiting', since: NOW - 120, waitingFor: 'permission to run npm install' }),
       agent('boom', { state: 'error', since: NOW - 3600, error: 'rate_limit' }),
       agent('calm', { title: 'Tidy the docs', turnAt: NOW - 300 }),
@@ -179,7 +179,11 @@ describe('SessionList', () => {
     const sessions = ['ask', 'perm', 'boom', 'calm'].map((name) => session({ name, cmd: 'claude' }))
     render(<SessionList sessions={sessions} insights={insights} now={NOW * 1000} seenAt={() => NOW} active="perm" onAttach={vi.fn()} />)
     const chip = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name}`) }).querySelector('.session-chip')?.textContent
-    expect([chip('ask'), chip('perm'), chip('boom')]).toEqual(['Answer10m', 'Approve2m', 'Check1h'])
+    expect([chip('ask'), chip('perm'), chip('boom')]).toEqual(['Answer10m', 'Approve2m', 'Fix1h'])
+    const ask = screen.getByRole('button', { name: /^ask/ })
+    expect(ask.querySelector('.session-why')).toHaveTextContent(/^Question.*Pick a baseline$/)
+    expect(ask).toHaveAccessibleName('ask 10m Question , Pick a baseline')
+    expect(screen.getByRole('button', { name: /^perm/ }).title.split('\n').slice(0, 2)).toEqual(['perm', 'Permission to run npm install'])
     expect(screen.getByRole('button', { name: /^perm/ })).toHaveAccessibleName(/^perm 2m Permission to run npm install/)
     const calm = screen.getByRole('button', { name: /^calm/ })
     expect(calm.querySelector('.session-chip')).toBeNull()
