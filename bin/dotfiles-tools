@@ -294,7 +294,7 @@ remove_obsolete_shims() {
   [ -d "$old_directory" ] || return 0
   while IFS= read -r command_name; do
     [ -n "$command_name" ] || continue
-    if release_commands "$new_directory" | grep -Fxq "$command_name"; then
+    if grep -Fxq "$command_name" < <(release_commands "$new_directory"); then
       continue
     fi
     link_path="$PREFIX/bin/$command_name"
