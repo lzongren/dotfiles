@@ -944,11 +944,11 @@ if [ "$DETACH" = 1 ]; then
   remote_mkdir=""
   [ -n "$CDIR" ] && remote_mkdir="mkdir -p $(printf '%q' "$CDIR") && "
   # shellcheck disable=SC2029  # the command is quoted locally for the remote shell
-  detach_out="$(ssh -o ConnectTimeout=10 -o BatchMode=yes "$DEVBOX_HOST" \
-    "tmux has-session -t '='$(printf '%q' "$SESSION") 2>/dev/null && echo exists || { ${remote_mkdir}env LANG=C.UTF-8 $(printf '%q ' tmux new-session -d "${TMUX_ARGS[@]}") && echo created; }" </dev/null)" || {
+  if ! detach_out="$(ssh -o ConnectTimeout=10 -o BatchMode=yes "$DEVBOX_HOST" \
+    "tmux has-session -t '='$(printf '%q' "$SESSION") 2>/dev/null && echo exists || { ${remote_mkdir}env LANG=C.UTF-8 $(printf '%q ' tmux new-session -d "${TMUX_ARGS[@]}") && echo created; }" </dev/null)"; then
     echo "devbox: could not start $SESSION on $DEVBOX_HOST" >&2
     exit 1
-  }
+  fi
   case "$detach_out" in
     *exists) echo "exists $SESSION" ;;
     *created)
