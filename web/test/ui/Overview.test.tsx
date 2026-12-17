@@ -299,7 +299,27 @@ describe('Overview selection and seen', () => {
     view.rerender({ insights: insights([agent('older', { state: 'waiting', since: sec(5000), title: 'Older turn' })]) })
     expect(titles(/Needs you/)).toEqual(['zed', 'alpha'])
     expect(titles(/New since you looked/)).toEqual(['newer', 'older'])
+    expect(screen.getByRole('heading', { name: /^Needs you/ })).toHaveTextContent('Needs you 3')
+    expect(screen.getByRole('heading', { name: /^New since you looked/ })).toHaveTextContent('New since you looked 1')
+    const held = screen.getByRole('button', { name: /^Older turn/ })
+    expect(held.querySelector('.card-moved')).toHaveTextContent('→ Needs you')
+    expect(held).toHaveAccessibleName('Older turn → Needs you')
     fireEvent.mouseLeave(lanes)
+    expect(document.querySelector('.card-moved')).toBeNull()
+    expect(titles(/Needs you/)).toEqual(['older', 'zed', 'alpha'])
+    expect(titles(/New since you looked/)).toEqual(['newer'])
+  })
+
+  it('lets go of a held layout when the window comes back after you were away', () => {
+    const view = renderOverview()
+    const lanes = screen.getByRole('region', { name: /Needs you/ }).parentElement!
+    fireEvent.mouseEnter(lanes)
+    view.rerender({ insights: insights([agent('older', { state: 'waiting', since: sec(5000), title: 'Older turn' })]) })
+    expect(titles(/New since you looked/)).toEqual(['newer', 'older'])
+    act(() => {
+      window.dispatchEvent(new Event('blur'))
+      window.dispatchEvent(new Event('focus'))
+    })
     expect(titles(/Needs you/)).toEqual(['older', 'zed', 'alpha'])
     expect(titles(/New since you looked/)).toEqual(['newer'])
   })
@@ -324,7 +344,7 @@ describe('Overview selection and seen', () => {
     fireEvent.mouseEnter(lanes)
     view.rerender({ insights: insights([agent('old', { state: 'waiting', since: sec(30), title: 'Old one' })]) })
     expect(titles(/Needs you/)).toEqual(['zed', 'alpha'])
-    expect(screen.getByRole('button', { name: 'old' }).closest('details')).toBe(parked)
+    expect(screen.getByRole('button', { name: 'old → Needs you' }).closest('details')).toBe(parked)
   })
 
   it('walks a shelf that appears while held in the order it is drawn', () => {

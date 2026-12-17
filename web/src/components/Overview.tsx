@@ -1,4 +1,4 @@
-import { useEffect, useId, useReducer, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { AgentInsight, Artifact, Session } from '../shared/types'
 import {
   artifactName,
@@ -16,8 +16,9 @@ import {
   type Lane,
 } from '../insights'
 import { mmr, rarity, sharedRarest, similarity, topicsOf, words } from '../topics'
+import { useHold } from '../hold'
 import { ago } from '../time'
-import { headline, Name, verbOf } from './SessionList'
+import { headline, LANE_NAMES, Name, verbOf } from './SessionList'
 import { FileList, FilePreview, type FileRef } from './FilePreview'
 import { Icon, StateIcon, toneOf, type Tone } from './Icon'
 
@@ -45,6 +46,7 @@ const SECTIONS: Array<{ kind: Exclude<Kind, 'parked'>; title: string; empty: str
   { kind: 'recent', title: 'Recent, by topic', empty: '' },
 ]
 const KINDS: Kind[] = [...SECTIONS.map((s) => s.kind), 'parked']
+const KIND_OF: Record<Lane, Kind> = { blocked: 'needs', working: 'working', ready: 'new', recent: 'recent', parked: 'parked' }
 const byChange = (dir: 1 | -1) => (a: Row, b: Row) => dir * (changeMark(a.session, a.insight) - changeMark(b.session, b.insight))
 const shelfId = (s: Shelf) => `${s.kind}:${s.key}`
 
@@ -137,6 +139,7 @@ function Card({
   tabbable,
   usual,
   dense,
+  moved,
   onSelect,
   onOpen,
   onSeen,
@@ -147,6 +150,7 @@ function Card({
   tabbable: boolean
   usual: string
   dense: boolean
+  moved?: Lane
   onSelect: () => void
   onOpen: () => void
   onSeen: () => void
@@ -170,6 +174,12 @@ function Card({
   const age = <span className="card-age">{ago(now, changeMark(row.session, row.insight))}</span>
   const verb = verbOf(status.tone, insight)
   const hidden = <span id={`${id}-state`} className="visually-hidden">{status.label}</span>
+  const going = moved ? (
+    <span id={`${id}-moved`} className="card-moved">
+      → {LANE_NAMES[moved]}
+    </span>
+  ) : null
+  const also = moved ? ` ${id}-moved` : ''
   if (dense) {
     return (
       <li className="tile" data-tone={status.tone}>
@@ -178,12 +188,13 @@ function Card({
           className="card card-row"
           data-session={session.name}
           aria-pressed={selected}
-          aria-labelledby={`${id}-name`}
+          aria-labelledby={`${id}-name${also}`}
           aria-describedby={`${id}-state ${id}-line`}
           tabIndex={tabbable ? 0 : -1}
           onClick={onSelect}
         >
           {head}
+          {going}
           <span id={`${id}-line`} className="card-line">
             {title || plain(insight?.summary ?? '')}
           </span>
@@ -201,13 +212,14 @@ function Card({
         className="card"
         data-session={session.name}
         aria-pressed={selected}
-        aria-labelledby={title ? `${id}-title` : `${id}-name`}
+        aria-labelledby={`${title ? `${id}-title` : `${id}-name`}${also}`}
         aria-describedby={insight?.summary ? `${id}-state ${id}-summary` : `${id}-state`}
         tabIndex={tabbable ? 0 : -1}
         onClick={onSelect}
       >
         <span className="card-head">
           {head}
+          {going}
           {verb ? (
             <span className="session-chip">
               <span className="session-verb" aria-hidden="true">
@@ -494,10 +506,9 @@ export function Overview({
   const [opened, setOpened] = useState<Set<string>>(() => new Set())
   const [preview, setPreview] = useState<FileRef | null>(null)
   const [notice, setNotice] = useState<{ name: string; archived: boolean; gone: boolean; selected: string | null } | null>(null)
-  const [, rerender] = useReducer((n: number) => n + 1, 0)
+  const pin = useHold()
   const lanesRef = useRef<HTMLDivElement | null>(null)
   const detailRef = useRef<HTMLElement | null>(null)
-  const pointerInside = useRef(false)
   const held = useRef<Shelf[] | null>(null)
   const refocus = useRef<string | null>(null)
   const undoRef = useRef<HTMLButtonElement | null>(null)
@@ -515,14 +526,16 @@ export function Overview({
     }),
   )
   const { shelves: live, related } = layout([...rows.values()])
-  const holding = pointerInside.current || (lanesRef.current?.contains(document.activeElement) ?? false)
+  const holding = pin.holding(lanesRef.current?.contains(document.activeElement) ?? false)
   const placed = holding && held.current ? hold(held.current, live) : live
   if (!holding) held.current = live
   const shown = placed
     .filter((s) => s.kind !== 'parked' || parkedOpen)
     .map((s) => ({ ...s, rows: s.names.map((n) => rows.get(n)).filter((r): r is Row => r !== undefined) }))
   const of = (kind: Kind) => shown.filter((s) => s.kind === kind)
-  const count = (kind: Kind) => placed.filter((s) => s.kind === kind).reduce((n, s) => n + s.names.length, 0)
+  const sum = (list: Shelf[], kind: Kind) => list.filter((s) => s.kind === kind).reduce((n, s) => n + s.names.length, 0)
+  const count = (kind: Kind) => sum(live, kind)
+  const shows = (kind: Kind) => count(kind) > 0 || sum(placed, kind) > 0
   const order = shown.flatMap((s) => s.rows.map((r) => r.session.name))
   const current = selected === null ? null : (rows.get(selected) ?? null)
   const tabStop = current && order.includes(current.session.name) ? current.session.name : order[0]
@@ -621,7 +634,7 @@ export function Overview({
   const tally = new Map<string, number>()
   for (const m of models) tally.set(m, (tally.get(m) ?? 0) + 1)
   const usual = [...tally].sort((a, b) => b[1] - a[1])[0]?.[0] ?? ''
-  const card = (row: Row, dense = false) => (
+  const card = (row: Row, kind: Kind, dense = false) => (
     <Card
       key={row.session.name}
       row={row}
@@ -630,6 +643,7 @@ export function Overview({
       tabbable={row.session.name === tabStop}
       usual={usual}
       dense={dense}
+      moved={KIND_OF[row.lane] === kind ? undefined : row.lane}
       onSelect={() => setSelected(row.session.name)}
       onOpen={() => onOpen(row.session.name)}
       onSeen={() => onSeen([row.session.name])}
@@ -665,7 +679,7 @@ export function Overview({
             ) : null}
           </div>
           <ul className={dense ? 'rows' : all ? 'cards' : 'cards shelf'} aria-labelledby={heading}>
-            {s.rows.map((r) => card(r, dense))}
+            {s.rows.map((r) => card(r, kind, dense))}
           </ul>
         </div>
       )
@@ -683,19 +697,13 @@ export function Overview({
       <div
         ref={lanesRef}
         className="lanes"
-        onMouseEnter={() => {
-          pointerInside.current = true
-        }}
-        onMouseLeave={() => {
-          pointerInside.current = false
-          rerender()
-        }}
+        {...pin.events}
         onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) rerender()
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) pin.rerender()
         }}
       >
         {SECTIONS.map(({ kind, title, empty }) =>
-          (kind === 'recent' || kind === 'new') && count(kind) === 0 ? null : (
+          (kind === 'recent' || kind === 'new') && !shows(kind) ? null : (
             <section key={kind} className={`lane lane-${kind}`} aria-labelledby={`lane-${kind}`}>
               <div className="lane-head">
                 <h2 id={`lane-${kind}`} className="lane-title">
@@ -708,17 +716,17 @@ export function Overview({
                   </button>
                 ) : null}
               </div>
-              {count(kind) === 0 ? (
+              {!shows(kind) ? (
                 <p className="lane-empty">
                   {empty}
                   {kind === 'needs' && working > 0 ? ` ${working} agent${working === 1 ? '' : 's'} working.` : ''}
                 </p>
               ) : null}
-              {kind === 'recent' ? shelf('recent') : <ul className="cards">{of(kind).flatMap((s) => s.rows).map((r) => card(r))}</ul>}
+              {kind === 'recent' ? shelf('recent') : <ul className="cards">{of(kind).flatMap((s) => s.rows).map((r) => card(r, kind))}</ul>}
             </section>
           ),
         )}
-        {count('parked') > 0 ? (
+        {shows('parked') ? (
           <section className="lane lane-parked" aria-labelledby="lane-parked">
             <details open={parkedOpen} onToggle={(e) => setParkedOpen(e.currentTarget.open)}>
               <summary className="parked-toggle">

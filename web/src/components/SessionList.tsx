@@ -1,6 +1,7 @@
-import { useId, useReducer, useRef, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import type { AgentInsight, Session } from '../shared/types'
 import { changeMark, displayTitle, heardAt, isFresh, laneOf, type Lane } from '../insights'
+import { useHold } from '../hold'
 import { ago } from '../time'
 import { Icon, StateIcon, toneOf, type Tone } from './Icon'
 
@@ -37,6 +38,8 @@ const GROUPS: Array<{ lane: Lane; title: string }> = [
   { lane: 'recent', title: 'Recent' },
   { lane: 'parked', title: 'Idle over a week' },
 ]
+
+export const LANE_NAMES: Record<Lane, string> = { blocked: 'Needs you', working: 'Working', ready: 'New', recent: 'Recent', parked: 'Idle' }
 
 const STATES: Record<Tone, string> = { waiting: 'waiting', bell: 'bell', error: 'error', working: 'working', quiet: 'working, quiet', fresh: 'new', idle: '' }
 
@@ -75,16 +78,15 @@ export function SessionList({
   onArchive?: (name: string, on: boolean) => void
 }) {
   const id = useId()
-  const [, rerender] = useReducer((n: number) => n + 1, 0)
   const [parkedOpen, setParkedOpen] = useState(false)
   const [archiveOpen, setArchiveOpen] = useState(false)
   const [menu, setMenu] = useState<{ name: string; x: number; y: number } | null>(null)
   const navRef = useRef<HTMLElement | null>(null)
-  const pointerInside = useRef(false)
+  const hold = useHold()
   const held = useRef<Array<{ name: string; lane: Lane }>>([])
 
   if (sessions.length === 0) {
-    pointerInside.current = false
+    hold.drop()
     held.current = []
     return <p className="empty">No sessions yet. Type a name above to start one.</p>
   }
@@ -109,7 +111,7 @@ export function SessionList({
     ]),
   )
   const focused = document.activeElement?.closest('.session') ?? null
-  const holding = pointerInside.current || (focused !== null && (navRef.current?.contains(focused) ?? false))
+  const holding = hold.holding(focused !== null && (navRef.current?.contains(focused) ?? false))
   if (!holding) held.current = [...live].flatMap(([lane, names]) => names.map((name) => ({ name, lane })))
   const placedNames = new Set(held.current.map((p) => p.name))
   const placed = (lane: Lane) =>
@@ -126,9 +128,10 @@ export function SessionList({
     .map((s) => s.name)
     .sort()
 
-  const row = (name: string, restore = false) => {
+  const row = (name: string, restore = false, from?: Lane) => {
     const s = byName.get(name)
     if (!s) return null
+    const to = from && lanes.get(s.name) !== from ? lanes.get(s.name) : undefined
     const insight = insights.get(s.name)
     const title = insight ? displayTitle(headline(s), insight) : ''
     const info = title ? { text: title, live: true } : sessionSummary(s)
@@ -160,6 +163,7 @@ export function SessionList({
           <span className="session-name">
             <Name name={s.name} />
           </span>
+          {to ? <span className="session-moved">→ {LANE_NAMES[to]}</span> : null}
           {why ? null : (
             <span className="session-title" aria-hidden="true">
               {info.text}
@@ -209,15 +213,9 @@ export function SessionList({
     <nav
       ref={navRef}
       aria-label="sessions"
-      onMouseEnter={() => {
-        pointerInside.current = true
-      }}
-      onMouseLeave={() => {
-        pointerInside.current = false
-        rerender()
-      }}
+      {...hold.events}
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) rerender()
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) hold.rerender()
       }}
     >
       <div aria-live="polite" className="visually-hidden">
@@ -225,11 +223,12 @@ export function SessionList({
       </div>
       {GROUPS.map(({ lane, title }) => {
         const names = placed(lane)
-        if (names.length === 0 && lane !== 'blocked') return null
+        const total = live.get(lane)?.length ?? 0
+        if (names.length === 0 && total === 0 && lane !== 'blocked') return null
         const open = lane !== 'parked' || parkedOpen
-        const label = names.length ? (
+        const label = names.length || total ? (
           <>
-            {title} <span className="session-count">{names.length}</span>
+            {title} <span className="session-count">{total}</span>
           </>
         ) : (
           'Nothing needs you'
@@ -247,7 +246,7 @@ export function SessionList({
               )}
             </h2>
             {names.some((n) => open || n === active) ? (
-              <ul className="session-list">{(open ? names : names.filter((n) => n === active)).map((n) => row(n))}</ul>
+              <ul className="session-list">{(open ? names : names.filter((n) => n === active)).map((n) => row(n, false, lane))}</ul>
             ) : null}
           </div>
         )

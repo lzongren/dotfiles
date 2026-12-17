@@ -238,10 +238,39 @@ describe('SessionList', () => {
     const reordered = [session({ name: 'a', activityEpoch: NOW - 90 }), sessions[1], sessions[2]]
     view.rerender(<SessionList sessions={reordered} insights={waiting} {...props} />)
     const headings = () => screen.getAllByRole('heading').map((h) => h.textContent)
-    expect(headings()).toEqual(['Nothing needs you', 'Working 1', 'Recent 2'])
+    expect(headings()).toEqual(['Needs you 1', 'Working 0', 'Recent 2'])
+    const held = within(screen.getByRole('group', { name: 'Working 0' })).getByRole('button', { name: /^b/ })
+    expect(held.querySelector('.session-moved')).toHaveTextContent('→ Needs you')
+    expect(held).toHaveAccessibleName(/^b → Needs you/)
     expect(within(screen.getByRole('group', { name: 'Recent 2' })).getAllByRole('button').map((r) => r.querySelector('.session-name')?.textContent)).toEqual(['a', 'c'])
     fireEvent.mouseLeave(screen.getByRole('navigation'))
     expect(headings()).toEqual(['Needs you 1', 'Recent 2'])
+    expect(document.querySelector('.session-moved')).toBeNull()
+  })
+
+  it('lets go of a held layout when the window comes back after you were away, and holds again once the pointer moves', () => {
+    const insight = (state: AgentInsight['state']) => new Map<string, AgentInsight>([['b', { session: 'b', agent: 'claude', artifacts: [], commits: 0, state, since: NOW - 60 }]])
+    const sessions = [session({ name: 'a', activityEpoch: NOW - 10 }), session({ name: 'b', cmd: 'claude' })]
+    const props = { sessions, now: NOW * 1000, seenAt: () => NOW, active: null, onAttach: vi.fn() }
+    const view = render(<SessionList insights={insight('working')} {...props} />)
+    const nav = screen.getByRole('navigation')
+    fireEvent.mouseEnter(nav)
+    fireEvent.mouseMove(nav, { clientX: 20, clientY: 40 })
+    view.rerender(<SessionList insights={insight('waiting')} {...props} />)
+    const headings = () => screen.getAllByRole('heading').map((h) => h.textContent)
+    expect(headings()).toEqual(['Needs you 1', 'Working 0', 'Recent 1'])
+    act(() => {
+      window.dispatchEvent(new Event('blur'))
+      window.dispatchEvent(new Event('focus'))
+    })
+    expect(headings()).toEqual(['Needs you 1', 'Recent 1'])
+    fireEvent.mouseMove(nav, { clientX: 20, clientY: 40 })
+    view.rerender(<SessionList insights={insight('working')} {...props} />)
+    expect(headings()).toEqual(['Nothing needs you', 'Working 1', 'Recent 1'])
+    fireEvent.mouseMove(nav, { clientX: 24, clientY: 60 })
+    view.rerender(<SessionList insights={insight('waiting')} {...props} />)
+    expect(headings()).toEqual(['Needs you 1', 'Working 0', 'Recent 1'])
+    expect(within(screen.getByRole('group', { name: 'Working 0' })).getByRole('button', { name: /^b → Needs you/ })).toBeInTheDocument()
   })
 
   it('does not hold while focus is on a section toggle, only on a row', () => {
