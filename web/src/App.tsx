@@ -349,6 +349,7 @@ export function App() {
           onSelect={setActiveTab}
           onClose={closeTerminal}
           onRevive={revive}
+          onArchive={(name) => setArchived(name, true)}
         />
         <div className="overview-wrap" hidden={activeTab !== null}>
           <Overview

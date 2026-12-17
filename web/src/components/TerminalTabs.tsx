@@ -170,6 +170,7 @@ export function TerminalTabs({
   onSelect,
   onClose,
   onRevive,
+  onArchive,
 }: {
   tabs: string[]
   active: string | null
@@ -184,6 +185,7 @@ export function TerminalTabs({
   onSelect: (name: string | null) => void
   onClose: (name: string) => void
   onRevive?: (name: string) => Promise<string | null>
+  onArchive?: (name: string) => void
 }) {
   const id = useId()
   const [filesOpen, setFilesOpen] = useState<string | null>(null)
@@ -443,9 +445,10 @@ export function TerminalTabs({
               focusSignal={tab === active ? focusSignal : 0}
               lead={lead ? <span className="terminal-lead">{lead}</span> : undefined}
               reconnectSignal={reconnectSignal}
-              tools={
+              tools={[
                 insight ? (
                   <div
+                    key="files"
                     className="term-files"
                     tabIndex={-1}
                     onKeyDown={dismiss.onKeyDown}
@@ -483,8 +486,14 @@ export function TerminalTabs({
                       </section>
                     ) : null}
                   </div>
-                ) : null
-              }
+                ) : null,
+                onArchive ? (
+                  <button key="archive" type="button" aria-label={`Archive ${tab}`} onClick={() => onArchive(tab)}>
+                    <Icon name="archive" size={14} />
+                    Archive
+                  </button>
+                ) : null,
+              ]}
             />
             {over === tab ? <div className="drop-hint">Drop to copy into {tab}'s folder</div> : null}
             <p className="drop-note" role="status">

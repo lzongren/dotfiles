@@ -399,3 +399,27 @@ describe('a file open beside the terminal', () => {
     })
   })
 })
+
+describe('archive from a session tab', () => {
+  it('archives the open session from its terminal bar, with or without agent details', () => {
+    const onArchive = vi.fn()
+    render(
+      <TerminalTabs
+        tabs={['api', 'shell']}
+        active="shell"
+        sessions={[session('api'), session('shell')]}
+        insights={INSIGHTS}
+        now={NOW}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+        onArchive={onArchive}
+      />,
+    )
+    const archive = within(screen.getByTestId('pane-shell')).getByRole('button', { name: 'Archive shell' })
+    expect(archive).toHaveTextContent('Archive')
+    fireEvent.click(archive)
+    expect(onArchive).toHaveBeenCalledWith('shell')
+    fireEvent.click(within(screen.getByTestId('pane-api')).getByRole('button', { name: 'Archive api', hidden: true }))
+    expect(onArchive).toHaveBeenLastCalledWith('api')
+  })
+})
