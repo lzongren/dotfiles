@@ -26,8 +26,16 @@ export function isFresh(session: Session, insight: AgentInsight | undefined, see
   return session.bell && session.activityEpoch > seenAt
 }
 
+const ASKS_YOU = /\b(?:blocked|waiting|stuck) (?:on|for) (?:you|your)\b|\bneeds? (?:you|your)\b|\b(?:allow|approve) `?Bash\(|\/goal clear/i
+
+export function asksYou(insight: AgentInsight | undefined, nowMs: number): boolean {
+  if (!insight?.summary || insight.state === 'waiting') return false
+  const said = insight.summaryAt ?? insight.turnAt ?? 0
+  return Math.floor(nowMs / 1000) - (insight.turnAt ?? said) < PARK_AFTER && (insight.askAt ?? 0) <= said && ASKS_YOU.test(insight.summary)
+}
+
 export function laneOf(session: Session, insight: AgentInsight | undefined, seenAt: number, nowMs: number): Lane {
-  if (insight?.state === 'waiting') return 'blocked'
+  if (insight?.state === 'waiting' || asksYou(insight, nowMs)) return 'blocked'
   if (insight?.state === 'working') return 'working'
   if (Math.floor(nowMs / 1000) - session.activityEpoch >= PARK_AFTER) return 'parked'
   if (insight?.state === 'error') return 'blocked'
