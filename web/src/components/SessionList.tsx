@@ -51,7 +51,7 @@ export function verbOf(tone: Tone, insight: AgentInsight | undefined): string {
   const asked = insight?.waitingFor ?? ''
   if (tone === 'waiting') return /^permission/i.test(asked) ? 'Approve' : /^question/i.test(asked) ? 'Answer' : 'Reply'
   if (tone === 'error') return 'Fix'
-  if (tone === 'bell') return 'Look'
+  if (tone === 'bell') return 'Open'
   return ''
 }
 

@@ -41,7 +41,7 @@ interface Shelf {
 }
 const SECTIONS: Array<{ kind: Exclude<Kind, 'parked'>; title: string; empty: string }> = [
   { kind: 'needs', title: 'Needs you', empty: 'Nothing needs you.' },
-  { kind: 'working', title: 'Working', empty: 'No agent is mid-turn.' },
+  { kind: 'working', title: 'Working', empty: 'No agent is working right now.' },
   { kind: 'new', title: 'New since you looked', empty: '' },
   { kind: 'recent', title: 'Recent, by topic', empty: '' },
 ]
