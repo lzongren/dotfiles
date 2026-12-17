@@ -168,6 +168,25 @@ describe('SessionList', () => {
     expect(screen.getByRole('button', { name: /ancient/ })).toBeInTheDocument()
   })
 
+  it('gives each row that needs you a chip with what to do and how long it has waited, and keeps calm rows to one line with their title', () => {
+    const agent = (name: string, over: Partial<AgentInsight>): [string, AgentInsight] => [name, { session: name, agent: 'claude', artifacts: [], commits: 0, state: 'ready', ...over }]
+    const insights = new Map<string, AgentInsight>([
+      agent('ask', { state: 'waiting', since: NOW - 600, waitingFor: 'question' }),
+      agent('perm', { state: 'waiting', since: NOW - 120, waitingFor: 'permission to run npm install' }),
+      agent('boom', { state: 'error', since: NOW - 3600, error: 'rate_limit' }),
+      agent('calm', { title: 'Tidy the docs', turnAt: NOW - 300 }),
+    ])
+    const sessions = ['ask', 'perm', 'boom', 'calm'].map((name) => session({ name, cmd: 'claude' }))
+    render(<SessionList sessions={sessions} insights={insights} now={NOW * 1000} seenAt={() => NOW} active="perm" onAttach={vi.fn()} />)
+    const chip = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name}`) }).querySelector('.session-chip')?.textContent
+    expect([chip('ask'), chip('perm'), chip('boom')]).toEqual(['Answer10m', 'Approve2m', 'Check1h'])
+    expect(screen.getByRole('button', { name: /^perm/ })).toHaveAccessibleName(/^perm 2m Permission to run npm install/)
+    const calm = screen.getByRole('button', { name: /^calm/ })
+    expect(calm.querySelector('.session-chip')).toBeNull()
+    expect(calm.querySelector('.session-why')).toBeNull()
+    expect(calm.querySelector('.session-title')).toHaveTextContent('Tidy the docs')
+  })
+
   it('keeps a row in its section while held so nothing moves under the pointer, then moves it', () => {
     const working = new Map<string, AgentInsight>([['b', { session: 'b', agent: 'claude', artifacts: [], commits: 0, state: 'working', since: NOW - 60 }]])
     const sessions = [session({ name: 'a', activityEpoch: NOW - 10 }), session({ name: 'b', cmd: 'claude' }), session({ name: 'c', activityEpoch: NOW - 50 })]

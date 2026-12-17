@@ -47,6 +47,14 @@ function whyOf(tone: Tone, insight: AgentInsight | undefined): string {
   return ''
 }
 
+function verbOf(tone: Tone, insight: AgentInsight | undefined): string {
+  const asked = insight?.waitingFor ?? ''
+  if (tone === 'waiting') return /^permission/i.test(asked) ? 'Approve' : /^question/i.test(asked) ? 'Answer' : 'Reply'
+  if (tone === 'error') return 'Check'
+  if (tone === 'bell') return 'Look'
+  return ''
+}
+
 export function SessionList({
   sessions,
   insights = new Map(),
@@ -126,7 +134,9 @@ export function SessionList({
     const info = title ? { text: title, live: true } : sessionSummary(s)
     const tone = toneOf(s, insight, isFresh(s, insight, seenAt(s.name)), now)
     const why = whyOf(tone, insight)
+    const verb = verbOf(tone, insight)
     const bell = s.bell && tone !== 'bell'
+    const age = <span className="session-idle">{tone === 'quiet' ? `quiet ${ago(now, heardAt(s, insight))}` : ago(now, sinceOf(s, insight, lanes.get(s.name) ?? 'recent'))}</span>
     return (
       <li key={s.name}>
         <button
@@ -150,12 +160,26 @@ export function SessionList({
           <span className="session-name">
             <Name name={s.name} />
           </span>
+          {why ? null : (
+            <span className="session-title" aria-hidden="true">
+              {info.text}
+            </span>
+          )}
           {bell ? (
             <span className="session-bell">
               <Icon name="bell" size={14} />
             </span>
           ) : null}
-          <span className="session-idle">{tone === 'quiet' ? `quiet ${ago(now, heardAt(s, insight))}` : ago(now, sinceOf(s, insight, lanes.get(s.name) ?? 'recent'))}</span>
+          {verb ? (
+            <span className="session-chip">
+              <span className="session-verb" aria-hidden="true">
+                {verb}
+              </span>
+              {age}
+            </span>
+          ) : (
+            age
+          )}
           {why ? <span className="session-why">{why}</span> : null}
           <span className="visually-hidden">
             {STATES[tone] && !why ? `, ${STATES[tone]}` : ''}
@@ -220,7 +244,7 @@ export function SessionList({
             <button type="button" aria-expanded={archiveOpen} onClick={() => setArchiveOpen(!archiveOpen)}>
               <Icon name="next" size={14} />
               Archived <span className="session-count">{archived.size}</span>
-              {needing ? ` · ${needing} need${needing === 1 ? 's' : ''} you` : ''}
+              {needing ? <span className="session-count-alert">{` · ${needing} need${needing === 1 ? 's' : ''} you`}</span> : null}
             </button>
           </h2>
           {archiveOpen ? <ul className="session-list">{stored.map(row)}</ul> : null}

@@ -661,13 +661,26 @@ kbd {
 }
 
 .session-count {
+  display: inline-flex;
+  justify-content: center;
+  min-width: 20px;
   margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--raised);
   color: var(--text);
+  line-height: 18px;
   font-variant-numeric: tabular-nums;
 }
 
-.session-group[data-lane='blocked'] .session-count {
-  color: inherit;
+.session-group[data-lane='blocked']:has(.session-list) .session-count {
+  background: var(--bell);
+  color: var(--bg);
+}
+
+.session-count-alert {
+  margin-left: 4px;
+  color: var(--bell);
 }
 
 .session-group-head button .session-count {
@@ -740,9 +753,9 @@ kbd {
   background-color: var(--selected);
 }
 
-.session[aria-current='true']:is([data-tone='waiting'], [data-tone='bell'], [data-tone='error']),
-.session[aria-current='true']:is([data-tone='waiting'], [data-tone='bell'], [data-tone='error']):hover {
-  box-shadow: inset 0 0 0 1px var(--accent);
+.session[aria-current='true'],
+.session[aria-current='true']:hover {
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .session:is([data-tone='fresh'], [data-tone='waiting'], [data-tone='bell'], [data-tone='error']) .session-name {
@@ -771,6 +784,47 @@ kbd {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.session:has(.session-title) .session-name {
+  flex: 0 1 auto;
+}
+
+.session-title {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--bell);
+  color: var(--bg);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.session[data-tone='error'] .session-chip {
+  background: var(--danger);
+}
+
+.session-verb::after {
+  content: ' ·';
+}
+
+.session-chip .session-idle {
+  color: inherit;
+  font-weight: 500;
 }
 
 .session-idle {
