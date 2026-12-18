@@ -2,7 +2,14 @@
 -- Refreshes every 30s. Draggable. Toggle with Ctrl+Opt+D.
 require("hs.ipc")
 
-local DEVBOX = os.getenv("HOME") .. "/Personal/dotfiles/bin/devbox"
+local function resolveDevbox()
+  local here = hs.fs.pathToAbsolute(debug.getinfo(1, "S").source:sub(2))
+  local beside = here and here:gsub("/hammerspoon/init%.lua$", "/bin/devbox")
+  if beside and beside ~= here and hs.fs.attributes(beside) then return beside end
+  return os.getenv("HOME") .. "/Personal/dotfiles/bin/devbox"
+end
+
+local DEVBOX = resolveDevbox()
 local REFRESH = 30 -- seconds
 
 -- Widget state
@@ -99,8 +106,7 @@ local function clickSession(name)
   if focusSession(name) then return end
   -- No existing tab — open a new Ghostty window running devbox <name>.
   -- `ghostty -e` execs the command directly (no login wrapper).
-  local devbox = os.getenv("HOME") .. "/Personal/dotfiles/bin/devbox"
-  hs.task.new("/opt/homebrew/bin/ghostty", nil, {"-e", devbox, name}):start()
+  hs.task.new("/opt/homebrew/bin/ghostty", nil, {"-e", DEVBOX, name}):start()
 end
 
 -- Dragging: on mouseDown inside the canvas, follow the mouse with an eventtap

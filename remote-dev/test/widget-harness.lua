@@ -24,6 +24,18 @@ hs = {
   end},
   hotkey = {bind = noop},
   timer = {doEvery = noop},
+  fs = {
+    pathToAbsolute = function(path)
+      local p = io.popen("realpath '" .. path .. "' 2>/dev/null")
+      local real = p:read("*l")
+      p:close()
+      return real
+    end,
+    attributes = function(path)
+      local f = io.open(path)
+      if f then f:close() return {} end
+    end,
+  },
 }
 package.preload["hs.ipc"] = function() return {} end
 

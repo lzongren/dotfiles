@@ -508,8 +508,13 @@ jump to that session's Ghostty tab (or open one); drag anywhere to move it;
 ```bash
 brew install --cask hammerspoon
 mkdir -p ~/.hammerspoon
-cp hammerspoon/init.lua ~/.hammerspoon/init.lua   # or symlink
+ln -sf "$PWD/hammerspoon/init.lua" ~/.hammerspoon/init.lua
 ```
+
+Run that from your checkout. Through the symlink the widget runs the
+`bin/devbox` beside its real file, so a `git pull` reaches it on the next
+Hammerspoon reload. A copied `init.lua` falls back to
+`~/Personal/dotfiles/bin/devbox`.
 
 Grant Hammerspoon **Accessibility** permission (System Settings → Privacy &
 Security) — needed for click-to-focus and dragging. Force a refresh from a

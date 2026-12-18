@@ -96,3 +96,21 @@ run_widget() {
   [[ "$output" == *"TEXT 🔔 1 need attention"* ]]
   [ "$(grep -c '^TEXT .* · ' <<<"$output")" -eq 4 ]
 }
+
+@test "widget: installed by symlink, it runs the devbox beside its real file" {
+  [ -n "$LUA" ] || skip "no lua interpreter"
+  mkdir -p "$BATS_TEST_TMPDIR/.hammerspoon"
+  ln -s "$REPO/hammerspoon/init.lua" "$BATS_TEST_TMPDIR/.hammerspoon/init.lua"
+  run "$LUA" "$BATS_TEST_DIRNAME/widget-harness.lua" "$BATS_TEST_TMPDIR/.hammerspoon/init.lua" FAIL
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"CMD /bin/bash -l -c \"$REPO/bin/devbox status --raw\""* ]]
+}
+
+@test "widget: a copied init.lua keeps the old devbox path" {
+  [ -n "$LUA" ] || skip "no lua interpreter"
+  mkdir -p "$BATS_TEST_TMPDIR/.hammerspoon"
+  cp "$REPO/hammerspoon/init.lua" "$BATS_TEST_TMPDIR/.hammerspoon/init.lua"
+  HOME=/home/someone run "$LUA" "$BATS_TEST_DIRNAME/widget-harness.lua" "$BATS_TEST_TMPDIR/.hammerspoon/init.lua" FAIL
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"CMD /bin/bash -l -c \"/home/someone/Personal/dotfiles/bin/devbox status --raw\""* ]]
+}
