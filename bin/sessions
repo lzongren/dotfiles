@@ -374,20 +374,6 @@ else
 fi
 
 WEB_ARCHIVE="${DEVBOX_WEB_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devbox/web}/archived.tsv"
-web_archive=""
-[[ -r "$WEB_ARCHIVE" ]] && web_archive="$(cat "$WEB_ARCHIVE" 2>/dev/null)" || true
-
-archived_record() {
-  local h n r
-  [[ -n "$web_archive" ]] || return 1
-  while IFS=$'\t' read -r h n r; do
-    if [[ "$h" == "$1" && "$n" == "$2" ]]; then
-      printf '%s' "${r//[[:cntrl:]]/}"
-      return 0
-    fi
-  done <<<"$web_archive"
-  return 1
-}
 
 print_row() {
   local type status ts name cwd extra sc age display_path
@@ -410,19 +396,59 @@ print_row() {
   printf '%-8s %s %-9s %-5s %-24s %s\n' "$type" "$sc" "$status" "$age" "$name" "${D}${display_path}${2:+  · $2}${Z}"
 }
 
+split_archived() {
+  awk '
+    FILENAME == ARGV[1] {
+      t = index($0, "\t")
+      if (!t) next
+      h = substr($0, 1, t - 1)
+      rest = substr($0, t + 1)
+      t = index(rest, "\t")
+      if (t) {
+        n = substr(rest, 1, t - 1)
+        r = substr(rest, t + 1)
+      } else {
+        n = rest
+        r = ""
+      }
+      gsub(/[[:cntrl:]]/, "", r)
+      if (!((h, n) in rec)) rec[h, n] = r
+      next
+    }
+    {
+      split($0, f, "|")
+      extra = $0
+      for (i = 0; i < 5; i++) {
+        p = index(extra, "|")
+        if (!p) {
+          extra = ""
+          break
+        }
+        extra = substr(extra, p + 1)
+      }
+      if (f[1] == "devbox" && ((extra, f[4]) in rec)) print "A\t" rec[extra, f[4]] "\t" $0
+      else print "L\t" $0
+    }
+  ' "$WEB_ARCHIVE" -
+}
+
 stored=()
-for e in "${sorted[@]+"${sorted[@]}"}"; do
-  IFS='|' read -r type _ _ name _ extra <<<"$e"
-  if [[ "$type" == "devbox" ]] && record="$(archived_record "$extra" "$name")"; then
-    stored+=("$e"$'\t'"$record")
-  else
+if [[ -r "$WEB_ARCHIVE" && -n "${sorted[0]+x}" ]]; then
+  while IFS= read -r line; do
+    case "$line" in
+      A$'\t'*) stored+=("${line#A$'\t'}") ;;
+      *) print_row "${line#L$'\t'}" ;;
+    esac
+  done < <(printf '%s\n' "${sorted[@]}" | split_archived)
+else
+  for e in "${sorted[@]+"${sorted[@]}"}"; do
     print_row "$e"
-  fi
-done
+  done
+fi
 
 if [[ -n "${stored[0]+x}" ]]; then
   printf '%sarchived:%s\n' "$D" "$Z"
   for e in "${stored[@]}"; do
-    print_row "${e%%$'\t'*}" "${e#*$'\t'}"
+    print_row "${e#*$'\t'}" "${e%%$'\t'*}"
   done
 fi
