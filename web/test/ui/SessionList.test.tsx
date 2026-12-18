@@ -207,6 +207,28 @@ describe('SessionList', () => {
     expect(calm.querySelector('.session-title')).toHaveTextContent('Tidy the docs')
   })
 
+  it('says how a finished turn ended on its row and in its name, PR opened or stopped, and tags nothing that is waiting or failed', () => {
+    const pr = (n: number, first: number) => ({ label: 'PR', url: `https://github.com/acme/ci/pull/${n}`, at: first, first, hits: 1, said: true, action: 'created' })
+    const agent = (name: string, over: Partial<AgentInsight>): [string, AgentInsight] => [name, { session: name, agent: 'claude', artifacts: [], commits: 0, state: 'ready', askAt: NOW - 3600, turnAt: NOW - 600, ...over }]
+    const insights = new Map<string, AgentInsight>([
+      agent('ci', { title: 'Flaky e2e', artifacts: [pr(201, NOW - 900)] }),
+      agent('fix', { title: 'Retry budget', artifacts: [pr(184, NOW - 2 * 86400)] }),
+      agent('seen', { title: 'Seen turn', turnAt: NOW - 5000 }),
+      agent('ask', { state: 'waiting', waitingFor: 'question', artifacts: [pr(9, NOW - 900)] }),
+      agent('boom', { state: 'error', error: 'rate_limit', artifacts: [pr(8, NOW - 900)] }),
+      agent('busy', { state: 'working', since: NOW - 60, artifacts: [pr(7, NOW - 900)] }),
+    ])
+    const sessions = ['ci', 'fix', 'seen', 'ask', 'boom', 'busy'].map((name) => session({ name, cmd: 'claude' }))
+    render(<SessionList sessions={sessions} insights={insights} now={NOW * 1000} seenAt={() => NOW - 1000} active={null} onAttach={vi.fn()} />)
+    const row = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name}\\b`) })
+    const outcome = (name: string) => row(name).querySelector('.session-outcome')?.textContent ?? null
+    expect(['ci', 'fix', 'seen', 'ask', 'boom', 'busy'].map(outcome)).toEqual(['PR #201 opened', 'stopped', 'stopped', null, null, null])
+    expect(row('ci')).toHaveAccessibleName('ci 10m , new, PR #201 opened, Flaky e2e')
+    expect(row('fix')).toHaveAccessibleName(/, new, stopped, Retry budget$/)
+    expect(row('seen')).toHaveAccessibleName('seen 1h , stopped, Seen turn')
+    expect(row('ci').querySelector('.state-icon')?.innerHTML).not.toMatch(/path/)
+  })
+
   it("ages, parks and orders rows by the agent's last turn, not by tmux redrawing the pane", () => {
     const turn = (name: string, ago: number): [string, AgentInsight] => [name, { session: name, agent: 'claude', state: 'ready', turnAt: NOW - ago, artifacts: [], commits: 0 }]
     const insights = new Map([turn('spike', 21 * 86400), turn('live', 120), turn('mid', 600)])

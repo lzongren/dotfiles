@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type DragEvent } from 'react'
 import { explain, uploadFile } from '../api'
 import { useDismiss } from '../dismiss'
-import { heardAt, isFresh, openableCount, plain, shownArtifacts } from '../insights'
+import { heardAt, isFresh, laneOf, openableCount, outcomeOf, plain, shownArtifacts } from '../insights'
 import type { AgentInsight, Session } from '../shared/types'
 import { UPLOAD_MAX, UPLOAD_TOO_LARGE } from '../shared/validate'
 import { ago } from '../time'
@@ -355,7 +355,8 @@ export function TerminalTabs({
           const row = sessions.find((s) => s.name === tab)
           const insight = insights.get(tab)
           const tone = row ? toneOf(row, insight, isFresh(row, insight, seenAt(tab)), now) : 'idle'
-          const label = TONES[tone]
+          const outcome = row ? outcomeOf(insight, laneOf(row, insight, seenAt(tab), now)) : ''
+          const label = [TONES[tone], outcome].filter(Boolean).join(', ')
           const word = tone === 'quiet' && row ? `quiet ${ago(now, heardAt(row, insight))}` : WORDS[tone]
           return (
             <span key={tab} className="tab" data-active={tab === active} data-drop={over === tab} {...zone(tab)}>
@@ -385,6 +386,11 @@ export function TerminalTabs({
                 {word ? (
                   <span className="tab-word" data-tone={tone} aria-hidden="true">
                     {word}
+                  </span>
+                ) : null}
+                {outcome ? (
+                  <span className="tab-outcome" data-outcome={outcome === 'stopped' ? 'stopped' : 'pr'} aria-hidden="true">
+                    {outcome}
                   </span>
                 ) : null}
               </button>

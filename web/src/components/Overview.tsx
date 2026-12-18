@@ -9,6 +9,7 @@ import {
   laneOf,
   ledger,
   modelName,
+  outcomeOf,
   plain,
   projectOf,
   rankArtifacts,
@@ -179,7 +180,13 @@ function Card({
       → {LANE_NAMES[moved]}
     </span>
   ) : null
-  const also = moved ? ` ${id}-moved` : ''
+  const outcome = outcomeOf(insight, row.lane)
+  const ended = outcome ? (
+    <span id={`${id}-outcome`} className="card-outcome" data-outcome={outcome === 'stopped' ? 'stopped' : 'pr'}>
+      {outcome}
+    </span>
+  ) : null
+  const also = `${moved ? ` ${id}-moved` : ''}${outcome ? ` ${id}-outcome` : ''}`
   if (dense) {
     return (
       <li className="tile" data-tone={status.tone}>
@@ -198,6 +205,7 @@ function Card({
           <span id={`${id}-line`} className="card-line">
             {title || plain(insight?.summary ?? '')}
           </span>
+          {ended}
           {age}
           {hidden}
         </button>
@@ -220,6 +228,7 @@ function Card({
         <span className="card-head">
           {head}
           {going}
+          {ended}
           {verb ? (
             <span className="session-chip">
               <span className="session-verb" aria-hidden="true">

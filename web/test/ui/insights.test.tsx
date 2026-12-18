@@ -11,6 +11,7 @@ import {
   loadSeen,
   markSeen,
   modelName,
+  outcomeOf,
   plain,
   projectOf,
   rankArtifacts,
@@ -113,6 +114,40 @@ describe('laneOf', () => {
     expect(laneOf(session({ cmd: 'zsh', bell: true, activityEpoch: sec(30) }), undefined, sec(60), NOW)).toBe('blocked')
     expect(laneOf(session({ cmd: 'zsh', bell: true, activityEpoch: sec(30) }), undefined, sec(10), NOW)).toBe('recent')
     expect(laneOf(session({ cmd: 'zsh' }), undefined, 0, NOW)).toBe('recent')
+  })
+})
+
+describe('outcomeOf', () => {
+  const pr = (n: number, first: number, action?: string) => artifact(`https://github.com/acme/api/pull/${n}`, { label: 'PR', first, at: first, said: true, action })
+  const done = (over: Partial<AgentInsight> = {}) => agent({ askAt: sec(3600), turnAt: sec(600), ...over })
+
+  it('names the PR a finished turn opened, otherwise says the turn stopped', () => {
+    const table: Array<[string, AgentInsight, string]> = [
+      ['PR created this turn', done({ artifacts: [pr(201, sec(900), 'created')] }), 'PR #201 opened'],
+      ['two PRs created this turn', done({ artifacts: [pr(13, sec(800), 'created'), pr(12, sec(900), 'created')] }), 'PR #12, #13 opened'],
+      ['PR created in an earlier turn', done({ artifacts: [pr(184, sec(2 * 86400), 'created')] }), 'stopped'],
+      ['PR only mentioned this turn', done({ artifacts: [pr(77, sec(900))] }), 'stopped'],
+      ['PR reviewed this turn', done({ artifacts: [pr(77, sec(900), 'reviewed')] }), 'stopped'],
+      ['something else created this turn', done({ artifacts: [artifact('https://r.example/CR-9', { first: sec(900), action: 'created' })] }), 'stopped'],
+      ['turn start unknown', done({ askAt: undefined, artifacts: [pr(201, sec(900), 'created')] }), 'stopped'],
+      ['plain stop', done(), 'stopped'],
+    ]
+    for (const [what, insight, label] of table) {
+      expect([what, outcomeOf(insight, 'ready')]).toEqual([what, label])
+      expect([what, outcomeOf(insight, 'recent')]).toEqual([what, label])
+    }
+  })
+
+  it('tags nothing that is waiting, failed, working, parked or blocked, and never claims success', () => {
+    const opened = { artifacts: [pr(201, sec(900), 'created')] }
+    expect(outcomeOf(done({ ...opened, state: 'waiting' }), 'blocked')).toBe('')
+    expect(outcomeOf(done({ ...opened, state: 'error' }), 'blocked')).toBe('')
+    expect(outcomeOf(done({ ...opened, state: 'working' }), 'working')).toBe('')
+    expect(outcomeOf(done({ ...opened, state: 'unknown' }), 'recent')).toBe('')
+    expect(outcomeOf(done(opened), 'parked')).toBe('')
+    expect(outcomeOf(done({ ...opened, summary: 'Blocked on your approval.' }), 'blocked')).toBe('')
+    expect(outcomeOf(undefined, 'recent')).toBe('')
+    for (const label of [outcomeOf(done(opened), 'ready'), outcomeOf(done(), 'ready')]) expect(label).not.toMatch(/[✓✔]|\b(?:success|passed|green|Answer|Approve|Reply|Fix|Open|New|quiet|working|error|bell)\b/i)
   })
 })
 

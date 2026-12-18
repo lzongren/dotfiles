@@ -3004,6 +3004,19 @@ details.fact[open] > summary {
   outline: none;
 }
 
+:is(.session-outcome, .card-outcome, .tab-outcome) {
+  flex: none;
+  color: var(--dim);
+  font-size: 12px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+:is(.session-outcome, .card-outcome, .tab-outcome)[data-outcome='pr'] {
+  color: var(--text);
+  font-weight: 500;
+}
+
 :is(.session-moved, .card-moved) {
   flex: none;
   color: var(--text);

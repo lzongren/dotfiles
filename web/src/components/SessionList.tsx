@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from 'react'
 import type { AgentInsight, Session } from '../shared/types'
-import { changeMark, displayTitle, heardAt, isFresh, laneOf, type Lane } from '../insights'
+import { changeMark, displayTitle, heardAt, isFresh, laneOf, outcomeOf, type Lane } from '../insights'
 import { useHold } from '../hold'
 import { ago } from '../time'
 import { Icon, StateIcon, toneOf, type Tone } from './Icon'
@@ -139,6 +139,7 @@ export function SessionList({
     const why = whyOf(tone, insight)
     const verb = verbOf(tone, insight)
     const bell = s.bell && tone !== 'bell'
+    const outcome = outcomeOf(insight, lanes.get(s.name) ?? 'recent')
     const age = <span className="session-idle">{tone === 'quiet' ? `quiet ${ago(now, heardAt(s, insight))}` : ago(now, changeMark(s, insight))}</span>
     return (
       <li key={s.name} className={restore ? 'session-stored' : undefined}>
@@ -169,6 +170,11 @@ export function SessionList({
               {info.text}
             </span>
           )}
+          {outcome ? (
+            <span className="session-outcome" data-outcome={outcome === 'stopped' ? 'stopped' : 'pr'} aria-hidden="true">
+              {outcome}
+            </span>
+          ) : null}
           {bell ? (
             <span className="session-bell">
               <Icon name="bell" size={14} />
@@ -196,6 +202,7 @@ export function SessionList({
           ) : null}
           <span className="visually-hidden">
             {STATES[tone] && !why ? `, ${STATES[tone]}` : ''}
+            {outcome ? `, ${outcome}` : ''}
             {bell ? ', bell' : ''}
             {s.attached ? ', attached' : ''}, {info.text}
           </span>

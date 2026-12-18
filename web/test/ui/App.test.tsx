@@ -223,7 +223,7 @@ describe('App', () => {
     insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [turn(NOW_EPOCH - 5)] }))
     render(<App />)
     await flush()
-    expect(within(screen.getByRole('region', { name: /New since you looked/ })).getByRole('button', { name: 'Fix it' })).toBeInTheDocument()
+    expect(within(screen.getByRole('region', { name: /New since you looked/ })).getByRole('button', { name: 'Fix it stopped' })).toBeInTheDocument()
     fireEvent.click(sidebar().getByRole('button', { name: /cc-demo/ }))
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15100)

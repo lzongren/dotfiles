@@ -92,6 +92,16 @@ export function artifactName(artifact: Pick<Artifact, 'label' | 'url'>): string 
   return /^\d+$/.test(last) ? `${artifact.label} ${last}` : last
 }
 
+export function outcomeOf(insight: AgentInsight | undefined, lane: Lane): string {
+  if (insight?.state !== 'ready' || (lane !== 'ready' && lane !== 'recent')) return ''
+  const start = insight.askAt
+  const opened = insight.artifacts
+    .filter((a) => start !== undefined && a.action === 'created' && a.first >= start && /\/pull\/\d+/.test(a.url))
+    .sort((a, b) => a.first - b.first)
+    .map((a) => artifactName(a).replace(/^PR /, ''))
+  return opened.length ? `PR ${opened.join(', ')} opened` : 'stopped'
+}
+
 function named(summary: string, artifact: Artifact): boolean {
   const pull = /\/pull\/(\d+)/.exec(artifact.url)
   if (pull) return new RegExp(`(?:PR\\s*#?|#)${pull[1]}\\b`).test(summary)
