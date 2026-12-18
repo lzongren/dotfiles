@@ -62,9 +62,19 @@ fi
 echo "---"
 [ "$total" -eq 0 ] && echo "No sessions. | color=#888888"
 
+DEVBOX_CONFIG="${DEVBOX_CONFIG:-$HOME/.config/devbox/config}"
+host="$(bash -c '[ -f "$1" ] && . "$1" >/dev/null 2>&1; printf "%s" "${DEVBOX_HOST:-dev}"' _ "$DEVBOX_CONFIG")"
+WEB_ARCHIVE="${DEVBOX_WEB_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devbox/web}/archived.tsv"
+
+archived_record() {
+  [ -r "$WEB_ARCHIVE" ] || return 1
+  awk -F'\t' -v h="$host" -v n="$1" '$1 == h && $2 == n { gsub(/[[:cntrl:]]/, "", $3); print $3; found = 1; exit } END { exit !found }' "$WEB_ARCHIVE"
+}
+
 now="$(date +%s)"
-while IFS='|' read -r name att act bell cmd _title path; do
-  [ -n "$name" ] || continue
+row() {
+  local name att act bell cmd path d idle color icon short
+  IFS='|' read -r name att act bell cmd _ path <<<"$1"
 
   # Compact idle time
   d=$((now - act))
@@ -105,8 +115,27 @@ while IFS='|' read -r name att act bell cmd _title path; do
   [ -z "$short" ] && short="~" || short="~/$short"
 
   echo "${icon} ${name} — ${cmd:-?} (${idle}) | sfcolor=${color} font=Menlo size=13"
-  echo "  ${short} | sfcolor=#555555 font=Menlo size=11"
+  echo "  ${short}${2:+ · $2} | sfcolor=#555555 font=Menlo size=11"
+}
+
+stored=()
+while IFS= read -r line; do
+  name="${line%%|*}"
+  bell="$(cut -d'|' -f4 <<<"$line")"
+  [ -n "$name" ] || continue
+  if [ "$bell" != 1 ] && record="$(archived_record "$name")"; then
+    stored+=("$record"$'\t'"$line")
+  else
+    row "$line"
+  fi
 done <<<"$raw"
+
+if [ "${#stored[@]}" -gt 0 ]; then
+  echo "archived: | color=#888888 size=11"
+  for e in "${stored[@]}"; do
+    row "${e#*$'\t'}" "${e%%$'\t'*}"
+  done
+fi
 
 echo "---"
 echo "Summarize (LLM) | terminal=true bash=$DEVBOX param1=status param2=--summary"

@@ -114,3 +114,50 @@ run_widget() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"CMD /bin/bash -l -c \"/home/someone/Personal/dotfiles/bin/devbox status --raw\""* ]]
 }
+
+web_archive() {
+  export DEVBOX_WEB_STATE="$BATS_TEST_TMPDIR/web"
+  mkdir -p "$DEVBOX_WEB_STATE"
+  printf 'stub-host\tmain\tstopped · 1 artifact\nstub-host\tcc-demo\t\nother-host\tlogs\t\n' >"$DEVBOX_WEB_STATE/archived.tsv"
+}
+
+@test "swiftbar: sessions archived in devbox web come last, under archived:, with how they ended" {
+  raw_from_devbox "$REPO/web/test/fixtures/tmux-probe.txt"
+  stub_devbox 0
+  web_archive
+  run "$PLUGIN_DIR/devbox-status.30s.sh"
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == "⬡ 🔔1 |"* ]]
+  [ "$(grep -c ' — ' <<<"$output")" -eq 4 ]
+  order="$(grep -E ' — |^archived:' <<<"$output" | sed -E 's/^(archived:).*/\1/; s/^[^ ]+ ([^—]+) — .*/\1/' | tr '\n' '/')"
+  [ "$order" = "cc-demo/api - ~/work/api/logs/archived:/main/" ]
+  [[ "$(grep -A1 ' main — ' <<<"$output" | tail -1)" == "  ~ · stopped · 1 artifact |"* ]]
+}
+
+@test "swiftbar: without a devbox web archive there is no archived: line" {
+  raw_from_devbox "$REPO/web/test/fixtures/tmux-probe.txt"
+  stub_devbox 0
+  export DEVBOX_WEB_STATE="$BATS_TEST_TMPDIR/none"
+  run "$PLUGIN_DIR/devbox-status.30s.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"archived:"* ]]
+}
+
+@test "widget: sessions archived in devbox web come last, under archived:, with how they ended" {
+  raw_from_devbox "$REPO/web/test/fixtures/tmux-probe.txt"
+  web_archive
+  run_widget "$BATS_TEST_TMPDIR/raw.txt"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"TEXT 🔔 1 need attention"* ]]
+  order="$(grep -E '^TEXT ([^ ]+ [^ ].* · |archived:)' <<<"$output" | sed -E 's/^TEXT (archived:).*/\1/; s/^TEXT [^ ]+ (.*)  [^ ]+ · .*/\1/' | tr '\n' '/')"
+  [ "$order" = "cc-demo/api - ~/work/api/logs/archived:/main/" ]
+  [[ "$output" == *"TEXT   ~ · stopped · 1 artifact"* ]]
+}
+
+@test "widget: without a devbox web archive there is no archived: line" {
+  raw_from_devbox "$REPO/web/test/fixtures/tmux-probe.txt"
+  export DEVBOX_WEB_STATE="$BATS_TEST_TMPDIR/none"
+  run_widget "$BATS_TEST_TMPDIR/raw.txt"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"archived:"* ]]
+}
