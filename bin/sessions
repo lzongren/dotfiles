@@ -152,7 +152,7 @@ refresh_remote_cache() {
   while IFS='|' read -r activity attached sname; do
     [[ -z "$sname" ]] && continue
     status="detached"
-    [[ "$attached" == "1" ]] && status="attached"
+    [[ "$attached" =~ ^[1-9][0-9]*$ ]] && status="attached"
     printf 'devbox|%s|%s|%s||%s\n' "$status" "$activity" "$sname" "$DEVBOX_HOST"
   done <<<"$remote_out" >"$tmp"
 
@@ -295,7 +295,7 @@ if [[ "$SHOW_REMOTE" == "true" && -f "$DEVBOX_CONFIG" ]]; then
       while IFS='|' read -r activity attached sname; do
         [[ -z "$sname" ]] && continue
         status="detached"
-        [[ "$attached" == "1" ]] && status="attached"
+        [[ "$attached" =~ ^[1-9][0-9]*$ ]] && status="attached"
         entries+=("devbox|${status}|${activity}|${sname}||${DEVBOX_HOST}")
       done <<<"$remote_out"
     fi

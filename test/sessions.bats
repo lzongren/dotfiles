@@ -186,3 +186,29 @@ SH
   [ "$status" -eq 0 ]
   [ -z "$output" ]
 }
+
+@test "refresh counts a session with two clients as attached" {
+  cat > "$MOCK_BIN/ssh" <<'SH'
+#!/bin/sh
+echo "1600000000|2|two-clients"
+echo "1600000100|0|no-clients"
+SH
+  chmod +x "$MOCK_BIN/ssh"
+
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" "$SESSIONS" --refresh-remote-cache
+  [ "$status" -eq 0 ]
+  grep -q '^devbox|attached|1600000000|two-clients|' "$MOCK_HOME/.cache/sessions/remote-entries"
+  grep -q '^devbox|detached|1600000100|no-clients|' "$MOCK_HOME/.cache/sessions/remote-entries"
+}
+
+@test "live listing counts a session with two clients as attached" {
+  cat > "$MOCK_BIN/ssh" <<SH
+#!/bin/sh
+echo "$NOW|2|two-clients"
+SH
+  chmod +x "$MOCK_BIN/ssh"
+
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" "$SESSIONS" --days 1
+  [ "$status" -eq 0 ]
+  printf '%s\n' "$output" | grep -Eq '^devbox +. attached +.*two-clients'
+}
