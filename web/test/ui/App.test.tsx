@@ -340,6 +340,19 @@ describe('App', () => {
     expect(sidebar().getByRole('button', { name: /^Archived 1/ })).toBeInTheDocument()
   })
 
+  it('keeps and sends the newest entries when this browser holds more than the server takes', async () => {
+    const box = marksServer()
+    const old = Object.fromEntries(Array.from({ length: 5010 }, (_, i) => [`stub-host:gone${i}`, { at: 1000 + i, on: false }]))
+    localStorage.setItem('devbox.archived', JSON.stringify({ ...old, 'stub-host:api': { at: NOW_EPOCH * 1000 - 5000, on: true } }))
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    render(<App />)
+    await flush()
+    expect(box.posts).toHaveLength(1)
+    expect(Object.keys(box.posts[0].archive)).toHaveLength(5000)
+    expect(box.marks.archive['stub-host:api']).toEqual({ at: NOW_EPOCH * 1000 - 5000, on: true })
+    expect(sidebar().getByRole('button', { name: /^Archived 1/ })).toBeInTheDocument()
+  })
+
   it('shows what another browser archived and restored, with nothing in this browser', async () => {
     const box = marksServer({ archive: { 'stub-host:api': { at: NOW_EPOCH * 1000 - 5000, on: true } }, seen: { since: NOW_EPOCH - 9000, sessions: {} } })
     fetchMock.mockImplementation(async () => response(okBody(ROWS)))

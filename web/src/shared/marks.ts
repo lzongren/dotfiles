@@ -57,11 +57,11 @@ export function recordText(mark: ArchiveMark): string {
   return [result, ...prs, count].filter(Boolean).join(' · ')
 }
 
-export function parseMarks(raw: unknown): Marks | null {
+export function parseMarks(raw: unknown, limit = MARKS_MAX): Marks | null {
   if (!record(raw)) return null
   const archive: Record<string, ArchiveMark> = {}
   if (raw.archive !== undefined) {
-    if (!record(raw.archive) || Object.keys(raw.archive).length > MARKS_MAX) return null
+    if (!record(raw.archive) || Object.keys(raw.archive).length > limit) return null
     for (const [key, value] of Object.entries(raw.archive)) {
       const mark = archiveMark(value)
       if (mark && splitKey(key)) archive[key] = mark
@@ -69,7 +69,7 @@ export function parseMarks(raw: unknown): Marks | null {
   }
   let seen: SeenMarks | null = null
   if (record(raw.seen) && stamp(raw.seen.since) && record(raw.seen.sessions)) {
-    if (Object.keys(raw.seen.sessions).length > MARKS_MAX) return null
+    if (Object.keys(raw.seen.sessions).length > limit) return null
     const sessions: Record<string, number> = {}
     for (const [name, at] of Object.entries(raw.seen.sessions)) if (NAME.test(name) && stamp(at)) sessions[name] = at
     seen = { since: raw.seen.since, sessions }
@@ -77,13 +77,37 @@ export function parseMarks(raw: unknown): Marks | null {
   return { archive, seen }
 }
 
+export function capMarks(marks: Marks): Marks {
+  const keys = Object.keys(marks.archive)
+  const archive =
+    keys.length <= MARKS_MAX
+      ? marks.archive
+      : Object.fromEntries(
+          Object.entries(marks.archive)
+            .sort(([, a], [, b]) => Number(b.on) - Number(a.on) || b.at - a.at)
+            .slice(0, MARKS_MAX),
+        )
+  if (!marks.seen || Object.keys(marks.seen.sessions).length <= MARKS_MAX) return { archive, seen: marks.seen }
+  const sessions = Object.fromEntries(
+    Object.entries(marks.seen.sessions)
+      .sort(([, a], [, b]) => b - a)
+      .slice(0, MARKS_MAX),
+  )
+  return { archive, seen: { since: marks.seen.since, sessions } }
+}
+
+export function readMarks(raw: unknown): Marks | null {
+  const marks = parseMarks(raw, Infinity)
+  return marks && capMarks(marks)
+}
+
 export function mergeMarks(base: Marks, incoming: Marks): Marks {
   const archive = { ...base.archive }
   for (const [key, mark] of Object.entries(incoming.archive)) if (!archive[key] || mark.at > archive[key].at) archive[key] = mark
-  if (!base.seen || !incoming.seen) return { archive, seen: base.seen ?? incoming.seen }
+  if (!base.seen || !incoming.seen) return capMarks({ archive, seen: base.seen ?? incoming.seen })
   const sessions = { ...base.seen.sessions }
   for (const [name, at] of Object.entries(incoming.seen.sessions)) sessions[name] = Math.max(sessions[name] ?? 0, at)
-  return { archive, seen: { since: Math.min(base.seen.since, incoming.seen.since), sessions } }
+  return capMarks({ archive, seen: { since: Math.min(base.seen.since, incoming.seen.since), sessions } })
 }
 
 export function archivedLines(marks: Marks): string {

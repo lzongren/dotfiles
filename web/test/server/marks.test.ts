@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createApp, type App } from '../../server/index.js'
-import { archivedLines, mergeMarks, parseMarks, recordText } from '../../src/shared/marks.js'
+import { archivedLines, MARKS_MAX, mergeMarks, parseMarks, readMarks, recordText } from '../../src/shared/marks.js'
 
 const stubsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../stubs')
 
@@ -58,6 +58,33 @@ describe('archive and seen marks', () => {
   it('writes the record after the host and name for the shell surfaces', () => {
     const marks = parseMarks({ archive: { 'h:ci': { at: 1, on: true, result: 'PR #201 opened', prs: ['PR #201'], artifacts: 1 }, 'h:old': { at: 1, on: false, result: 'stopped' } } })!
     expect(archivedLines(marks)).toBe('h\tci\tPR #201 opened · 1 artifact\n')
+  })
+
+  it('keeps at most MARKS_MAX of each map, dropping restored rows first, then the oldest', () => {
+    const archive = Object.fromEntries(Array.from({ length: MARKS_MAX }, (_, i) => [`h:a${i}`, { at: 1000 + i, on: true }]))
+    const restored = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`h:r${i}`, { at: 900000 + i, on: false }]))
+    const sessions = Object.fromEntries(Array.from({ length: MARKS_MAX }, (_, i) => [`s${i}`, 1000 + i]))
+    const merged = mergeMarks(
+      { archive: { ...restored, ...archive }, seen: { since: 1, sessions } },
+      { archive: { 'h:new': { at: 999999, on: true } }, seen: { since: 1, sessions: { fresh: 999999 } } },
+    )
+    expect(Object.keys(merged.archive)).toHaveLength(MARKS_MAX)
+    expect(merged.archive['h:new']).toEqual({ at: 999999, on: true })
+    expect(Object.keys(merged.archive).filter((key) => key.startsWith('h:r'))).toEqual([])
+    expect(merged.archive['h:a0']).toBeUndefined()
+    expect(merged.archive['h:a1']).toEqual({ at: 1001, on: true })
+    expect(Object.keys(merged.seen!.sessions)).toHaveLength(MARKS_MAX)
+    expect(merged.seen!.sessions.fresh).toBe(999999)
+    expect(merged.seen!.sessions.s0).toBeUndefined()
+  })
+
+  it('reads a stored map over the limit as its newest MARKS_MAX entries, while a request over the limit is still refused', () => {
+    const raw = { archive: Object.fromEntries(Array.from({ length: MARKS_MAX + 10 }, (_, i) => [`h:a${i}`, { at: 1 + i, on: true }])) }
+    expect(parseMarks(raw)).toBeNull()
+    const read = readMarks(raw)!
+    expect(Object.keys(read.archive)).toHaveLength(MARKS_MAX)
+    expect(read.archive['h:a0']).toBeUndefined()
+    expect(read.archive[`h:a${MARKS_MAX + 9}`]).toEqual({ at: MARKS_MAX + 10, on: true })
   })
 
   it('refuses a body that is not marks', () => {
@@ -151,5 +178,57 @@ describe('marks API', () => {
     expect((await call({ method: 'POST', body: { archive: {} }, origin: 'http://evil.example' })).status).toBe(403)
     expect((await call({ method: 'POST', body: [] })).status).toBe(400)
     expect((await call({ method: 'PUT', body: {} })).status).toBe(404)
+  })
+})
+
+describe('marks store limits', () => {
+  let app: App
+  let root: string
+  let stateDir: string
+
+  beforeAll(async () => {
+    root = mkdtempSync(path.join(tmpdir(), 'devbox-web-marks-cap.'))
+    mkdirSync(path.join(root, 'dist'))
+    writeFileSync(path.join(root, 'dist/index.html'), '<html></html>')
+    stateDir = path.join(root, 'state')
+    mkdirSync(stateDir, { mode: 0o700 })
+    app = await createApp({ port: 0, bin: stubsDir, stateDir, distRoot: path.join(root, 'dist'), version: '0' })
+  })
+
+  afterAll(async () => {
+    await app.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const call = (body?: unknown) =>
+    fetch(`${app.url.split('#')[0]}api/marks`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { Authorization: `Bearer ${app.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+  const file = () => path.join(stateDir, 'marks.json')
+
+  it('reads a stored file over the limit as its newest entries, and a new archive keeps them', async () => {
+    const archive = Object.fromEntries(Array.from({ length: MARKS_MAX + 100 }, (_, i) => [`stub-host:a${i}`, { at: 1700000000000 + i, on: true }]))
+    writeFileSync(file(), JSON.stringify({ archive, seen: { since: 1, sessions: { a1: 5 } } }), { mode: 0o600 })
+    const read = await (await call()).json()
+    expect(Object.keys(read.archive)).toHaveLength(MARKS_MAX)
+    expect(read.seen).toEqual({ since: 1, sessions: { a1: 5 } })
+    const posted = await call({ archive: { 'stub-host:alpha': { at: 1800000000000, on: true } } })
+    expect(posted.status).toBe(200)
+    const stored = JSON.parse(readFileSync(file(), 'utf8'))
+    expect(Object.keys(stored.archive)).toHaveLength(MARKS_MAX)
+    expect(stored.archive['stub-host:alpha']).toEqual({ at: 1800000000000, on: true })
+    expect(stored.archive[`stub-host:a${MARKS_MAX + 99}`]).toBeDefined()
+    expect(stored.seen).toEqual({ since: 1, sessions: { a1: 5 } })
+  })
+
+  it('moves a damaged file aside, private, before it saves over it', async () => {
+    writeFileSync(file(), '{nope', { mode: 0o600 })
+    expect((await call({ archive: { 'stub-host:beta': { at: 1800000001000, on: true } } })).status).toBe(200)
+    const aside = path.join(stateDir, 'marks.json.damaged')
+    expect(readFileSync(aside, 'utf8')).toBe('{nope')
+    expect(statSync(aside).mode & 0o777).toBe(0o600)
+    expect(JSON.parse(readFileSync(file(), 'utf8')).archive).toEqual({ 'stub-host:beta': { at: 1800000001000, on: true } })
   })
 })

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { explain, getInsights, getMarks, getSessions, postMarks, reviveSession, type ApiResult } from './api'
 import type { AgentInsight, SessionsResponse } from './shared/types'
-import { mergeMarks, parseMarks, recordText, type ArchiveMark } from './shared/marks'
+import { capMarks, mergeMarks, readMarks, recordText, type ArchiveMark } from './shared/marks'
 import { adoptSeen, artifactName, changeMark, laneOf, loadSeen, markSeen, outcomeOf, seenMarks, type Lane } from './insights'
 import { usePoll } from './poll'
 import { initToken, onFreshToken } from './token'
@@ -33,7 +33,7 @@ function storedWidth(): number {
 
 function storedArchive(): Record<string, ArchiveMark> {
   try {
-    return parseMarks({ archive: JSON.parse(localStorage.getItem(ARCHIVE_KEY) ?? '{}') as unknown })?.archive ?? {}
+    return readMarks({ archive: JSON.parse(localStorage.getItem(ARCHIVE_KEY) ?? '{}') as unknown })?.archive ?? {}
   } catch {
     return {}
   }
@@ -134,10 +134,10 @@ export function App() {
     syncing.current = true
     const posting = unsynced.current
     unsynced.current = false
-    const local = () => ({ archive: storedArchive(), seen: seenMarks(Date.now()) })
+    const local = () => capMarks({ archive: storedArchive(), seen: seenMarks(Date.now()) })
     const result = posting ? await postMarks(local()) : await getMarks()
     syncing.current = false
-    const server = result.kind === 'ok' ? parseMarks(result.data) : null
+    const server = result.kind === 'ok' ? readMarks(result.data) : null
     if (!server) {
       unsynced.current ||= posting
       return
