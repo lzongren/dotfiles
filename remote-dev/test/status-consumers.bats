@@ -1,0 +1,98 @@
+#!/usr/bin/env bats
+
+setup() {
+  REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+  STUBS="$BATS_TEST_TMPDIR/stubs"
+  mkdir -p "$STUBS"
+  printf '#!/bin/bash\nshift\nexec "$@"\n' >"$STUBS/timeout"
+  chmod +x "$STUBS/timeout"
+  export DEVBOX_CONFIG="$BATS_TEST_TMPDIR/config"
+  printf 'DEVBOX_HOST="stub-host"\n' >"$DEVBOX_CONFIG"
+
+  PLUGIN_DIR="$BATS_TEST_TMPDIR/plugin"
+  mkdir -p "$PLUGIN_DIR"
+  cp "$REPO/bin/devbox-status.30s.sh" "$PLUGIN_DIR/"
+
+  LUA=""
+  for c in lua lua5.4 lua5.3 lua5.2 lua5.1 luajit; do
+    if command -v "$c" >/dev/null 2>&1; then
+      LUA="$(command -v "$c")"
+      break
+    fi
+  done
+}
+
+# Args: file the stub ssh cats (empty file = host up, no tmux server)
+raw_from_devbox() {
+  printf '#!/bin/bash\ncat %q\n' "$1" >"$STUBS/ssh"
+  chmod +x "$STUBS/ssh"
+  PATH="$STUBS:/usr/bin:/bin" "$REPO/bin/devbox" status --raw >"$BATS_TEST_TMPDIR/raw.txt"
+}
+
+# Args: exit status the stub devbox returns after printing raw.txt
+stub_devbox() {
+  printf '#!/bin/bash\ncat %q\nexit %s\n' "$BATS_TEST_TMPDIR/raw.txt" "$1" >"$PLUGIN_DIR/devbox"
+  chmod +x "$PLUGIN_DIR/devbox"
+}
+
+run_widget() {
+  [ -n "$LUA" ] || skip "no lua interpreter"
+  run "$LUA" "$BATS_TEST_DIRNAME/widget-harness.lua" "$REPO/hammerspoon/init.lua" "$1"
+}
+
+@test "a host with no tmux server prints No sessions. for status --raw" {
+  : >"$BATS_TEST_TMPDIR/empty"
+  raw_from_devbox "$BATS_TEST_TMPDIR/empty"
+  [ "$(cat "$BATS_TEST_TMPDIR/raw.txt")" = "No sessions." ]
+}
+
+@test "swiftbar: No sessions. reads as zero sessions, not one" {
+  : >"$BATS_TEST_TMPDIR/empty"
+  raw_from_devbox "$BATS_TEST_TMPDIR/empty"
+  stub_devbox 0
+  run "$PLUGIN_DIR/devbox-status.30s.sh"
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == "⬡ 0/0 |"* ]]
+  [[ "$output" != *"○ No sessions."* ]]
+  [[ "$output" == *$'\n'"No sessions. |"* ]]
+  [[ "$output" == *"Refresh | refresh=true"* ]]
+}
+
+@test "swiftbar: an unreachable host still says unreachable" {
+  : >"$BATS_TEST_TMPDIR/raw.txt"
+  stub_devbox 1
+  run "$PLUGIN_DIR/devbox-status.30s.sh"
+  [[ "${lines[0]}" == "⬡ – |"* ]]
+  [[ "$output" == *"devbox: unreachable"* ]]
+}
+
+@test "swiftbar: the shared fixture counts every row" {
+  raw_from_devbox "$REPO/web/test/fixtures/tmux-probe.txt"
+  stub_devbox 0
+  run "$PLUGIN_DIR/devbox-status.30s.sh"
+  [[ "${lines[0]}" == "⬡ 🔔1 |"* ]]
+  [ "$(grep -c ' — ' <<<"$output")" -eq 4 ]
+}
+
+@test "widget: No sessions. reads as zero sessions, not unreachable" {
+  : >"$BATS_TEST_TMPDIR/empty"
+  raw_from_devbox "$BATS_TEST_TMPDIR/empty"
+  run_widget "$BATS_TEST_TMPDIR/raw.txt"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"TEXT unreachable"* ]]
+  [[ "$output" == *"TEXT no sessions"* ]]
+}
+
+@test "widget: a failing devbox still reads as unreachable" {
+  run_widget FAIL
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"TEXT unreachable"* ]]
+}
+
+@test "widget: the shared fixture lists every row" {
+  raw_from_devbox "$REPO/web/test/fixtures/tmux-probe.txt"
+  run_widget "$BATS_TEST_TMPDIR/raw.txt"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"TEXT 🔔 1 need attention"* ]]
+  [ "$(grep -c '^TEXT .* · ' <<<"$output")" -eq 4 ]
+}

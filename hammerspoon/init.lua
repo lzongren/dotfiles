@@ -48,7 +48,7 @@ end
 local function fetchSessions()
   local cmd = '/bin/bash -l -c "' .. DEVBOX .. ' status --raw" 2>/dev/null'
   local out, status = hs.execute(cmd)
-  if not status or not out or out == "" then return {} end
+  if not status or not out or out == "" then return {}, false end
   local sessions = {}
   for line in out:gmatch("[^\n]+") do
     local name, att, act, bell, cmd_s, title, path =
@@ -65,7 +65,7 @@ local function fetchSessions()
       })
     end
   end
-  return sessions
+  return sessions, true
 end
 
 -- Focus the Ghostty tab whose title contains "devbox:<name>". Tab titles are
@@ -138,7 +138,7 @@ local function startDrag(clickY)
   dragTap:start()
 end
 
-local function drawWidget(sessions)
+local function drawWidget(sessions, reachable)
   if canvas then canvas:delete() end
 
   local now = os.time()
@@ -179,9 +179,12 @@ local function drawWidget(sessions)
   })
 
   local countText, countColor
-  if #sessions == 0 then
+  if not reachable then
     countText = "unreachable"
     countColor = redColor
+  elseif #sessions == 0 then
+    countText = "no sessions"
+    countColor = headerColor
   elseif bells > 0 then
     countText = "🔔 " .. bells .. " need attention"
     countColor = bellColor
@@ -254,8 +257,9 @@ local function drawWidget(sessions)
 end
 
 function refresh()
-  currentSessions = fetchSessions()
-  drawWidget(currentSessions)
+  local reachable
+  currentSessions, reachable = fetchSessions()
+  drawWidget(currentSessions, reachable)
 end
 
 -- Toggle visibility: Ctrl+Opt+D

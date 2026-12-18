@@ -43,10 +43,12 @@ if [ -z "$raw" ]; then
   exit 0
 fi
 
+[ "$raw" = "No sessions." ] && raw=""
+
 # Raw format: name|attached|activity|bell|cmd|title|path (see lib.sh devbox_status_lines).
 # attached can be >1 (multiple clients), so compare against 0, not 1.
-total="$(wc -l <<<"$raw" | tr -d ' ')"
-attached="$(awk -F'|' '$2 != 0' <<<"$raw" | wc -l | tr -d ' ')"
+total="$(grep -c . <<<"$raw")"
+attached="$(awk -F'|' 'NF && $2 != 0' <<<"$raw" | wc -l | tr -d ' ')"
 bells="$(awk -F'|' '$4 == 1' <<<"$raw" | wc -l | tr -d ' ')"
 
 # Menu bar: yellow bell if any session needs attention, green if any attached.
@@ -58,6 +60,7 @@ else
   echo "⬡ 0/${total} | sfcolor=#888888"
 fi
 echo "---"
+[ "$total" -eq 0 ] && echo "No sessions. | color=#888888"
 
 now="$(date +%s)"
 while IFS='|' read -r name att act bell cmd _title path; do
