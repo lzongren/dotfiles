@@ -109,6 +109,29 @@ EOF
   grep -Fxq "DEVBOX_WEB_STATE=$real_state" "$CALLS"
 }
 
+# Args: path whose permission bits to print
+mode_of() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+
+@test "web: the state dir and the server log are private to you" {
+  chmod 755 "$DEVBOX_WEB_STATE"
+  : >"$DEVBOX_WEB_STATE/server.log"
+  chmod 644 "$DEVBOX_WEB_STATE/server.log"
+  run "$DEVBOX" web --no-open
+  [ "$status" -eq 0 ]
+  [ "$(mode_of "$DEVBOX_WEB_STATE")" = 700 ]
+  [ "$(mode_of "$DEVBOX_WEB_STATE/server.log")" = 600 ]
+}
+
+@test "web: a state dir it creates is private to you" {
+  DEVBOX_WEB_STATE="$BATS_TEST_TMPDIR/fresh/webstate"
+  run "$DEVBOX" web --no-open
+  [ "$status" -eq 0 ]
+  [ "$(mode_of "$DEVBOX_WEB_STATE")" = 700 ]
+  [ "$(mode_of "$DEVBOX_WEB_STATE/server.log")" = 600 ]
+}
+
 @test "web: --no-open suppresses the browser" {
   run "$DEVBOX" web --no-open
   [ "$status" -eq 0 ]
