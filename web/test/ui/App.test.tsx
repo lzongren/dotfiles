@@ -24,6 +24,7 @@ vi.mock('../../src/components/WorkspacePalette', () => ({
 import { App } from '../../src/App'
 import { initToken } from '../../src/token'
 import type { AgentInsight, Session, SessionsResponse } from '../../src/shared/types'
+import { mergeMarks, parseMarks, type Marks } from '../../src/shared/marks'
 
 const NOW_EPOCH = 1800000000
 
@@ -60,6 +61,20 @@ type FetchMock = Mock<(url: string, init: RequestInit) => Promise<Response>>
 
 let fetchMock: FetchMock
 let insightsMock: FetchMock
+let marksMock: FetchMock
+
+function marksServer(start: Marks = { archive: {}, seen: null }) {
+  const box = { marks: start, posts: [] as Marks[] }
+  marksMock.mockImplementation(async (_url, init) => {
+    if (init?.method === 'POST') {
+      const incoming = parseMarks(JSON.parse(String(init.body)))!
+      box.posts.push(incoming)
+      box.marks = mergeMarks(box.marks, incoming)
+    }
+    return response(box.marks)
+  })
+  return box
+}
 
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: false })
@@ -70,6 +85,7 @@ beforeEach(() => {
   localStorage.clear()
   fetchMock = vi.fn()
   insightsMock = vi.fn(async () => response({ fetchedAt: Date.now(), agents: [] }))
+  marksMock = vi.fn(async () => response({ error: 'not_found', message: 'no such endpoint' }, 404))
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) =>
     url === '/api/theme'
       ? response({ ghostty: null })
@@ -79,7 +95,9 @@ beforeEach(() => {
           ? response({ day: url.slice(11), text: '' })
           : url === '/api/insights'
             ? insightsMock(url, init)
-            : fetchMock(url, init),
+            : url === '/api/marks'
+              ? marksMock(url, init)
+              : fetchMock(url, init),
   )
 })
 
@@ -308,6 +326,60 @@ describe('App', () => {
     await flush()
     expect(sidebar().queryByRole('button', { name: /^cc-demo/ })).toBeNull()
     expect(sidebar().getByRole('button', { name: /^Archived 1/ })).toBeInTheDocument()
+  })
+
+  it("imports this browser's archive and seen maps into the server the first time it reaches it", async () => {
+    const box = marksServer()
+    localStorage.setItem('devbox.archived', JSON.stringify({ 'stub-host:api': NOW_EPOCH * 1000 - 5000 }))
+    localStorage.setItem('devbox.seen', JSON.stringify({ since: NOW_EPOCH - 9000, sessions: { main: NOW_EPOCH - 100 } }))
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    render(<App />)
+    await flush()
+    expect(box.marks).toEqual({ archive: { 'stub-host:api': { at: NOW_EPOCH * 1000 - 5000, on: true } }, seen: { since: NOW_EPOCH - 9000, sessions: { main: NOW_EPOCH - 100 } } })
+    expect(sidebar().getByRole('button', { name: /^Archived 1/ })).toBeInTheDocument()
+  })
+
+  it('shows what another browser archived and restored, with nothing in this browser', async () => {
+    const box = marksServer({ archive: { 'stub-host:api': { at: NOW_EPOCH * 1000 - 5000, on: true } }, seen: { since: NOW_EPOCH - 9000, sessions: {} } })
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    render(<App />)
+    await flush()
+    expect(sidebar().queryByRole('button', { name: /^api/ })).toBeNull()
+    expect(sidebar().getByRole('button', { name: /^Archived 1/ })).toBeInTheDocument()
+    box.marks = mergeMarks(box.marks, { archive: { 'stub-host:api': { at: NOW_EPOCH * 1000, on: false }, 'stub-host:main': { at: NOW_EPOCH * 1000, on: true } }, seen: null })
+    await advance(5000)
+    expect(sidebar().getByRole('button', { name: /^api/ })).toBeInTheDocument()
+    expect(sidebar().queryByRole('button', { name: /^main/ })).toBeNull()
+  })
+
+  it('shares what you have seen, so a second browser does not show it as new', async () => {
+    const done: AgentInsight = { session: 'cc-demo', agent: 'claude', state: 'ready', turnAt: NOW_EPOCH - 60, title: 'Fix flaky retry test', artifacts: [], commits: 0 }
+    marksServer({ archive: {}, seen: { since: NOW_EPOCH - 9000, sessions: { 'cc-demo': NOW_EPOCH - 60 } } })
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [done] }))
+    render(<App />)
+    await flush()
+    await flush()
+    expect(sidebar().queryByRole('group', { name: /^New since you looked/ })).toBeNull()
+    expect(document.title).toBe('stub-host · devbox')
+  })
+
+  it('keeps archiving in this browser while the server call fails, and hands it over once the server answers', async () => {
+    marksMock.mockImplementation(async () => response({ error: 'internal', message: 'down' }, 500))
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    const { unmount } = render(<App />)
+    await flush()
+    fireEvent.contextMenu(sidebar().getByRole('button', { name: /^api/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Archive api' }))
+    await flush()
+    expect(sidebar().getByRole('button', { name: /^Archived 1/ })).toBeInTheDocument()
+    unmount()
+    render(<App />)
+    await flush()
+    expect(sidebar().getByRole('button', { name: /^Archived 1/ })).toBeInTheDocument()
+    const box = marksServer()
+    await advance(5000)
+    expect(box.marks.archive['stub-host:api']).toMatchObject({ on: true })
   })
 
   it('archives a session from its details pane and restores it from the Archived group without a right-click', async () => {

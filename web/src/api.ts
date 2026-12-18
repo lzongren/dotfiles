@@ -10,6 +10,7 @@ import type {
   ThemeResponse,
   WorkspacesResponse,
 } from './shared/types'
+import type { Marks } from './shared/marks'
 import { getToken } from './token'
 
 export type ApiResult<T> =
@@ -73,6 +74,14 @@ export function createSession(body: CreateSessionRequest): Promise<ApiResult<Cre
 
 export function reviveSession(body: { name: string; path: string; agent: 'cc' | 'codex' | 'shell' }): Promise<ApiResult<{ name: string; state: 'created' | 'exists' }>> {
   return fetchJson<{ name: string; state: 'created' | 'exists' }>('/api/sessions/revive', { method: 'POST', body })
+}
+
+export function getMarks(): Promise<ApiResult<Marks>> {
+  return fetchJson<Marks>('/api/marks')
+}
+
+export function postMarks(body: Marks): Promise<ApiResult<Marks>> {
+  return fetchJson<Marks>('/api/marks', { method: 'POST', body })
 }
 
 export function getTheme(): Promise<ApiResult<ThemeResponse>> {

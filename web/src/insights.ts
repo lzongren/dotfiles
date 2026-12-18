@@ -1,3 +1,4 @@
+import type { SeenMarks } from './shared/marks'
 import type { AgentInsight, Artifact, Session } from './shared/types'
 
 export type Lane = 'blocked' | 'ready' | 'working' | 'recent' | 'parked'
@@ -77,6 +78,15 @@ export function markSeen(names: string[], mark: (name: string) => number, nowMs:
   const stored = read(nowMs)
   for (const name of names) stored.sessions[name] = Math.max(stored.sessions[name] ?? 0, mark(name))
   write(stored)
+}
+
+export function seenMarks(nowMs: number): SeenMarks {
+  const stored = read(nowMs)
+  return { since: stored.since, sessions: { ...stored.sessions } }
+}
+
+export function adoptSeen(seen: SeenMarks): void {
+  write({ since: seen.since, sessions: { ...seen.sessions } })
 }
 
 export function projectOf(path: string): string {
