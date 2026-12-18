@@ -69,15 +69,15 @@ describe('a link that survives a restart', () => {
     expect(existsSync(path.join(stateDir, 'state.json'))).toBe(false)
   })
 
-  it('mints a fresh token once the kept one is 30 days old', async () => {
+  it('mints a fresh token once the kept one is a day old', async () => {
     const first = await start()
     const minted = (JSON.parse(readFileSync(tokenFile(), 'utf8')) as { minted: number }).minted
     await first.close()
-    vi.spyOn(Date, 'now').mockReturnValue(minted + 29 * DAY)
+    vi.spyOn(Date, 'now').mockReturnValue(minted + DAY - 60_000)
     const still = await start()
     expect(still.token).toBe(first.token)
     await still.close()
-    vi.spyOn(Date, 'now').mockReturnValue(minted + 30 * DAY)
+    vi.spyOn(Date, 'now').mockReturnValue(minted + DAY)
     const rotated = await start()
     expect(rotated.token).not.toBe(first.token)
     expect(rotated.token).toMatch(/^[0-9a-f]{64}$/)

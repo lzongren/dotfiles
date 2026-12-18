@@ -112,9 +112,9 @@ A local dashboard of the remote tmux sessions, with in-browser terminals
 
 ```bash
 devbox web           # build if sources changed, start or reuse, open the URL
-devbox web url       # print the URL again (the token is kept across restarts for 30 days)
+devbox web url       # print the URL again (the token is kept across restarts for a day)
 devbox web status    # running?
-devbox web stop
+devbox web stop      # stop the server and retire its token
 ```
 
 Release installs keep their verified files immutable. On first launch, the
@@ -123,7 +123,7 @@ under `${XDG_CACHE_HOME:-~/.cache}/devbox/web/runtime/`, where `npm ci` and the
 build run. Source checkouts continue to build in their own `web/` directory.
 
 ```
-browser ──HTTP + WebSocket──► node server on 127.0.0.1:7733 (token kept 30 days)
+browser ──HTTP + WebSocket──► node server on 127.0.0.1:7733 (token kept a day)
                                  ├─ session list  ◄── devbox status --raw
                                  ├─ agent details ◄── ssh HOST python3 -I - < web/probe/agent-probe.py
                                  └─ terminal tab  ◄── ssh -t HOST tmux attach
@@ -247,8 +247,9 @@ web. The server binds 127.0.0.1 only; the token arrives in the URL
 fragment and every request must carry it. The server keeps its token in
 `token.json` (mode 0600) in its state dir, `${XDG_CACHE_HOME:-~/.cache}/devbox/web`,
 so a tab that was open before a restart keeps working. A token older than
-30 days, or a token file anyone else can read, is replaced at the next start;
-delete the file to get a new token at the next start. Override the port with
+a day, or a token file anyone else can read, is replaced at the next start.
+`devbox web stop` deletes the file, so every link printed before it stops
+working and the next start mints a new token. Override the port with
 `DEVBOX_WEB_PORT` or `--port`.
 
 Drop files on a terminal tab, or on the open terminal, to copy them into

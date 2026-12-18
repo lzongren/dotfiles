@@ -600,6 +600,7 @@ if [[ "$1" == "web" ]]; then
 
   case "$WEB_ACTION" in
     stop)
+      rm -f "$WEB_STATE_DIR/token.json"
       [ -f "$WEB_STATE" ] || {
         echo "devbox web: not running"
         exit 0

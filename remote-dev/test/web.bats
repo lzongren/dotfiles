@@ -168,6 +168,31 @@ EOF
   [ ! -f "$DEVBOX_WEB_STATE/state.json" ]
 }
 
+@test "web: stop deletes the kept token, so a link from before stops working" {
+  run "$DEVBOX" web --no-open
+  printf '{"token":"%064d","minted":1}' 0 >"$DEVBOX_WEB_STATE/token.json"
+  run "$DEVBOX" web stop
+  [ "$status" -eq 0 ]
+  [ ! -e "$DEVBOX_WEB_STATE/token.json" ]
+}
+
+@test "web: stop with no server running still deletes the kept token" {
+  printf '{"token":"%064d","minted":1}' 0 >"$DEVBOX_WEB_STATE/token.json"
+  run "$DEVBOX" web stop
+  [ "$status" -eq 0 ]
+  [ ! -e "$DEVBOX_WEB_STATE/token.json" ]
+}
+
+@test "web: a rebuild restart keeps the kept token, so open tabs keep working" {
+  run "$DEVBOX" web --no-open
+  printf '{"token":"%064d","minted":1}' 0 >"$DEVBOX_WEB_STATE/token.json"
+  sleep 1
+  touch "$TREE/web/src/changed.ts"
+  run "$DEVBOX" web --no-open
+  [ "$status" -eq 0 ]
+  [ -f "$DEVBOX_WEB_STATE/token.json" ]
+}
+
 @test "web: stop refuses to kill a recycled pid without the marker" {
   sleep 60 &
   other=$!

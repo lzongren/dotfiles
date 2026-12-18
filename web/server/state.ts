@@ -28,7 +28,7 @@ export function removeState(dir: string, ownPid: number): void {
   if (recordedPid === null || recordedPid === ownPid) rmSync(file, { force: true })
 }
 
-export const TOKEN_MAX_AGE_MS = 30 * 24 * 3600 * 1000
+export const TOKEN_MAX_AGE_MS = 24 * 3600 * 1000
 
 function readKeptToken(file: string, now: number): string | null {
   try {
