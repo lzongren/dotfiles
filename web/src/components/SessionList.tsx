@@ -143,8 +143,9 @@ export function SessionList({
     const why = whyOf(tone, insight)
     const verb = verbOf(tone, insight)
     const bell = s.bell && tone !== 'bell'
-    const outcome = outcomeOf(insight, lanes.get(s.name) ?? 'recent')
     const record = restore ? records.get(s.name) : undefined
+    const live = outcomeOf(insight, lanes.get(s.name) ?? 'recent')
+    const outcome = record?.split(' · ').includes(live) ? '' : live
     const age = <span className="session-idle">{tone === 'quiet' ? `quiet ${ago(now, heardAt(s, insight))}` : ago(now, changeMark(s, insight))}</span>
     return (
       <li key={s.name} className={restore ? 'session-stored' : undefined}>

@@ -80,6 +80,24 @@ describe('SessionList', () => {
     expect(screen.queryByRole('button', { name: 'Restore cc-demo' })).toBeNull()
   })
 
+  it('says how an archived row ended once, from its record, and still shows a newer outcome that differs', () => {
+    const pr = { label: 'PR #5', url: 'https://git.example/acme/x/pull/5', at: NOW - 60, first: NOW - 60, hits: 1, said: true, action: 'created' as const }
+    const ready = (name: string, artifacts: AgentInsight['artifacts']): AgentInsight => ({ session: name, agent: 'claude', state: 'ready', askAt: NOW - 600, turnAt: NOW - 120, title: 'Done', artifacts, commits: 0 })
+    const rows = [session({ name: 'copy', cmd: 'claude' }), session({ name: 'ship', cmd: 'claude' })]
+    const insights = new Map([['copy', ready('copy', [])], ['ship', ready('ship', [pr])]])
+    const records = new Map([['copy', 'stopped · 1 artifact'], ['ship', 'stopped']])
+    render(<SessionList sessions={rows} insights={insights} now={NOW * 1000} active={null} onAttach={vi.fn()} archived={new Set(['copy', 'ship'])} records={records} onArchive={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: /^Archived 2/ }))
+    const shelf = within(screen.getByRole('group', { name: /^Archived 2/ }))
+    const copy = shelf.getByRole('button', { name: /^copy/ })
+    expect(copy.querySelector('.session-outcome')).toBeNull()
+    expect(copy).toHaveAccessibleName(expect.stringContaining('archived: stopped · 1 artifact'))
+    expect(copy.querySelector('.visually-hidden')!.textContent!.match(/stopped/g)).toHaveLength(1)
+    const ship = shelf.getByRole('button', { name: /^ship/ })
+    expect(ship.querySelector('.session-outcome')).toHaveTextContent('PR #5 opened')
+    expect(ship).toHaveAccessibleName(expect.stringContaining(', PR #5 opened, '))
+  })
+
   it('closes the right-click menu on Escape without archiving', () => {
     const onArchive = vi.fn()
     render(<SessionList sessions={ROWS} now={NOW * 1000} active={null} onAttach={vi.fn()} archived={new Set()} onArchive={onArchive} />)
