@@ -173,12 +173,14 @@ if [[ -t 1 ]]; then
   D=$'\033[2m'
   G=$'\033[32m'
   Y=$'\033[33m'
+  C=$'\033[36m'
   Z=$'\033[0m'
 else
   B=''
   D=''
   G=''
   Y=''
+  C=''
   Z=''
 fi
 
@@ -368,8 +370,10 @@ for e in "${sorted[@]+"${sorted[@]}"}"; do
 
   # Color by status
   case "$status" in
+    waiting) sc="${B}${Y}●${Z}" ;;
+    busy) sc="${C}●${Z}" ;;
     idle | active | attached) sc="${G}●${Z}" ;;
-    detached) sc="${Y}○${Z}" ;;
+    detached) sc="${D}○${Z}" ;;
     *) sc="${D}·${Z}" ;;
   esac
 
