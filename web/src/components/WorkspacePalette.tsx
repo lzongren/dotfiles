@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createSession, explain, getWorkspaces } from '../api'
-import type { AgentChoice, Session, Workspace } from '../shared/types'
+import type { AgentChoice, AgentInsight, Session, Workspace } from '../shared/types'
+import { changeMark } from '../insights'
 import { isValidSessionName } from '../shared/validate'
 import { ago } from '../time'
 import { Icon } from './Icon'
@@ -26,6 +27,7 @@ export function buildItems(
   sessions: Session[],
   workspaces: Workspace[],
   createRoot: string | null,
+  insights: Map<string, AgentInsight> = new Map(),
 ): Item[] {
   const q = query.trim().toLowerCase()
   const live = new Map(sessions.filter((s) => s.attachable).map((s) => [s.name, s]))
@@ -38,12 +40,12 @@ export function buildItems(
       kind: session ? 'live' : 'folder',
       name: w.name,
       root: w.root,
-      ts: Math.max(w.mtime, session?.activityEpoch ?? 0),
+      ts: session ? changeMark(session, insights.get(w.name)) : w.mtime,
     })
     seen.add(w.name)
   }
   for (const s of live.values()) {
-    if (!seen.has(s.name)) items.push({ key: `s:${s.name}`, kind: 'live', name: s.name, root: null, ts: s.activityEpoch })
+    if (!seen.has(s.name)) items.push({ key: `s:${s.name}`, kind: 'live', name: s.name, root: null, ts: changeMark(s, insights.get(s.name)) })
   }
   const matched = items
     .filter((item) => item.name.toLowerCase().includes(q))
@@ -59,11 +61,13 @@ export function buildItems(
 
 export function WorkspacePalette({
   sessions,
+  insights,
   now,
   onOpen,
   onSessionsChanged,
 }: {
   sessions: Session[]
+  insights?: Map<string, AgentInsight>
   now: number
   onOpen: (name: string) => void
   onSessionsChanged?: () => void
@@ -110,7 +114,7 @@ export function WorkspacePalette({
     return () => document.removeEventListener('keydown', onKey)
   }, [])
 
-  const items = useMemo(() => buildItems(query, sessions, workspaces, root), [query, sessions, workspaces, root])
+  const items = useMemo(() => buildItems(query, sessions, workspaces, root, insights), [query, sessions, workspaces, root, insights])
   const found = items.findIndex((item) => item.key === selectedKey)
   const index = found === -1 ? 0 : found
   const current = items[index]

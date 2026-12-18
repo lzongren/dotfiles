@@ -359,6 +359,7 @@ export function App() {
         </h1>
         <WorkspacePalette
           sessions={data.sessions}
+          insights={insights}
           now={now}
           onOpen={openTerminal}
           onSessionsChanged={pollSessions}

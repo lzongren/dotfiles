@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 import { buildItems, WorkspacePalette } from '../../src/components/WorkspacePalette'
-import type { Session, Workspace, WorkspacesResponse } from '../../src/shared/types'
+import type { AgentInsight, Session, Workspace, WorkspacesResponse } from '../../src/shared/types'
 
 const NOW = 1800000000
 
@@ -81,6 +81,18 @@ describe('buildItems', () => {
       ['eval-harness', 'folder'],
       ['scratch', 'live'],
       ['paper-review', 'folder'],
+    ])
+  })
+
+  it("dates a live session by its agent's last turn, the age the sidebar shows, and a folder by its last change", () => {
+    const turn = (name: string, turnAt: number): [string, AgentInsight] => [name, { session: name, agent: 'claude', state: 'ready', turnAt, artifacts: [], commits: 0 }]
+    const insights = new Map([turn('scratch', NOW - 21 * 86400), turn('eval-latency', NOW - 9 * 86400)])
+    const items = buildItems('', SESSIONS, WORKSPACES, 'work', insights)
+    expect(items.map((i) => [i.name, i.ts])).toEqual([
+      ['eval-harness', NOW - 60],
+      ['paper-review', NOW - 86400 * 3],
+      ['eval-latency', NOW - 9 * 86400],
+      ['scratch', NOW - 21 * 86400],
     ])
   })
 
