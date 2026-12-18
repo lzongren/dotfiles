@@ -27,6 +27,7 @@ import type { AgentInsight, Session, SessionsResponse } from '../../src/shared/t
 import { mergeMarks, parseMarks, type Marks } from '../../src/shared/marks'
 
 const NOW_EPOCH = 1800000000
+const realTimeout = globalThis.setTimeout
 
 function session(overrides: Partial<Session>): Session {
   return {
@@ -614,6 +615,47 @@ describe('App', () => {
     expect(sidebar().getAllByRole('button')).toHaveLength(3)
     expect(status()).toHaveTextContent('Back in touch with stub-host.')
     expect(window.location.hash).toBe('')
+  })
+
+  it('gives an expired tab one command to copy, and keeps the paste-a-link way', async () => {
+    const writeText = vi.fn(async () => undefined)
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } })
+    fetchMock.mockImplementation(async () => response({ error: 'unauthorized', message: 'bad token' }, 401))
+    render(<App />)
+    await flush()
+    expect(within(status()).getByText('devbox web', { selector: '.conn-cmd code' })).toBeInTheDocument()
+    expect(status()).toHaveTextContent('devbox web url')
+    fireEvent.click(within(status()).getByRole('button', { name: 'Copy devbox web' }))
+    await flush()
+    expect(writeText).toHaveBeenCalledWith('devbox web')
+    expect(status()).toHaveTextContent('Copied')
+  })
+
+  it('gives a tab whose server stopped the same command to copy', async () => {
+    fetchMock.mockImplementation(() => Promise.reject(new TypeError('fetch failed')))
+    render(<App />)
+    await flush()
+    expect(within(status()).getByRole('button', { name: 'Copy devbox web' })).toBeInTheDocument()
+  })
+
+  it('comes back by itself when devbox web opens a fresh tab with a new link', async () => {
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) =>
+      (init.headers as Record<string, string>).Authorization === 'Bearer fresh'
+        ? response(okBody(ROWS))
+        : response({ error: 'unauthorized', message: 'bad token' }, 401),
+    )
+    render(<App />)
+    await flush()
+    expect(status()).toHaveTextContent("This tab's link has expired")
+    const other = new BroadcastChannel('devbox-web-token')
+    other.postMessage('fresh')
+    other.close()
+    await act(async () => {
+      await new Promise((resolve) => realTimeout(resolve, 20))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(sidebar().getAllByRole('button')).toHaveLength(3)
+    expect(status()).toHaveTextContent('Back in touch with stub-host.')
   })
 
   it('keeps stale sessions marked with their age and the retry countdown when the host drops, then says it is back', async () => {

@@ -267,9 +267,11 @@ Can't reach HOST               ssh failed or timed out; the last sessions and
                                agent states stay on screen "as of N ago", and
                                it retries every 5 seconds
 The dashboard server isn't     the local server stopped; run devbox web
-  answering
-This tab's link has expired    the server restarted with a new token; run
-                               devbox web, or paste its new link into this tab
+  answering                    (Copy puts it on the clipboard)
+This tab's link has expired    the server has a new token, or the tab never
+                               had one; run devbox web (Copy puts it on the
+                               clipboard) and this tab picks up the new link
+                               by itself, or paste the new link into this tab
 Agent details unavailable      only the agent probe failed; tiles show the
                                sessions without agent states until it recovers
 Waiting on HOST                a refresh has had no answer for 3 seconds

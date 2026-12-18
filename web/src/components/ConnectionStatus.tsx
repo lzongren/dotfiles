@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { ago } from '../time'
 
 export type Cause = 'remote' | 'local' | 'probe' | 'auth'
@@ -40,8 +40,8 @@ const HINTS: Record<Cause, ReactNode> = {
   ),
   auth: (
     <>
-      The dashboard server restarted with a new link. Run <code>devbox web</code> for a fresh tab, or paste the link from{' '}
-      <code>devbox web url</code> into this one.
+      The dashboard server has a new link. Run <code>devbox web</code> for a fresh tab, and this tab picks it up too, or paste the link
+      from <code>devbox web url</code> into this one.
     </>
   ),
 }
@@ -74,7 +74,30 @@ interface Notice {
   hint?: ReactNode
   detail?: string
   retry?: string
+  command?: string
   live: string
+}
+
+const COMMAND: Partial<Record<Cause, string>> = { local: 'devbox web', auth: 'devbox web' }
+
+function CopyCommand({ command }: { command: string }) {
+  const [said, setSaid] = useState('')
+  const copy = () => {
+    if (!navigator.clipboard) return setSaid('Select it and copy it by hand.')
+    void navigator.clipboard.writeText(command).then(
+      () => setSaid('Copied'),
+      () => setSaid('Select it and copy it by hand.'),
+    )
+  }
+  return (
+    <p className="conn-cmd">
+      <code>{command}</code>
+      <button type="button" className="conn-retry" aria-label={`Copy ${command}`} onClick={copy}>
+        Copy
+      </button>
+      <span aria-live="polite">{said}</span>
+    </p>
+  )
 }
 
 function noticeOf(sessions: Feed, insights: Feed, agentStates: boolean, host: string, now: number, recoveredAt: number | null): Notice | null {
@@ -90,6 +113,7 @@ function noticeOf(sessions: Feed, insights: Feed, agentStates: boolean, host: st
       hint: HINTS[failure.cause],
       detail: failure.cause === 'remote' || failure.cause === 'probe' ? failure.message : undefined,
       retry: sessions.pendingSince !== null ? undefined : failure.cause === 'auth' ? 'Check again' : 'Retry now',
+      command: COMMAND[failure.cause],
       live: `${title}.`,
     }
   }
@@ -176,6 +200,7 @@ export function ConnectionStatus({
               {notice.detail ? <span className="conn-detail"> Last error: {notice.detail}</span> : null}
             </p>
           ) : null}
+          {notice.command ? <CopyCommand command={notice.command} /> : null}
         </section>
       ) : null}
       <p className="visually-hidden" role="status">

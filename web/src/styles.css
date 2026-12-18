@@ -2934,6 +2934,29 @@ details.fact[open] > summary {
   font-weight: 500;
 }
 
+.conn-cmd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 6px 0 0;
+}
+
+.conn-cmd code {
+  padding: 2px 6px;
+  background: var(--tile);
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 13px;
+  user-select: all;
+}
+
+.conn-cmd .conn-retry,
+.conn-slot-page .conn-cmd .conn-retry {
+  margin: 0;
+}
+
 .conn-retry {
   height: 26px;
   background: var(--tile);

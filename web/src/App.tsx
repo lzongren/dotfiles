@@ -4,7 +4,7 @@ import type { AgentInsight, SessionsResponse } from './shared/types'
 import { mergeMarks, parseMarks, recordText, type ArchiveMark } from './shared/marks'
 import { adoptSeen, artifactName, changeMark, laneOf, loadSeen, markSeen, outcomeOf, seenMarks, type Lane } from './insights'
 import { usePoll } from './poll'
-import { initToken } from './token'
+import { initToken, onFreshToken } from './token'
 import { ConnectionStatus, INSIGHTS_STALE_MS, type Cause, type Failure } from './components/ConnectionStatus'
 import { Gradient } from './components/Icon'
 import { Overview } from './components/Overview'
@@ -257,7 +257,9 @@ export function App() {
     }
     window.addEventListener('focus', retry)
     window.addEventListener('hashchange', onHash)
+    const stopFresh = onFreshToken(retry)
     return () => {
+      stopFresh()
       clearInterval(tick)
       window.removeEventListener('focus', retry)
       window.removeEventListener('hashchange', onHash)
