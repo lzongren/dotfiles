@@ -671,6 +671,26 @@ describe('App', () => {
     expect(status()).toHaveTextContent('Back in touch with stub-host.')
   })
 
+  it('keeps working when an old tab announces a link the server no longer takes', async () => {
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) =>
+      (init.headers as Record<string, string>).Authorization === 'Bearer tok'
+        ? response(okBody(ROWS))
+        : response({ error: 'unauthorized', message: 'bad token' }, 401),
+    )
+    render(<App />)
+    await flush()
+    const other = new BroadcastChannel('devbox-web-token')
+    other.postMessage('old-link')
+    other.close()
+    await act(async () => {
+      await new Promise((resolve) => realTimeout(resolve, 20))
+      await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(sessionStorage.getItem('devbox-web-token')).toBe('tok')
+    expect(sidebar().getAllByRole('button')).toHaveLength(3)
+    expect(screen.queryByText("This tab's link has expired")).toBeNull()
+  })
+
   it('keeps stale sessions marked with their age and the retry countdown when the host drops, then says it is back', async () => {
     fetchMock.mockImplementationOnce(async () => response(okBody(ROWS)))
     fetchMock.mockImplementationOnce(async () => response({ error: 'remote_unreachable', message: 'devbox timed out' }, 502))
