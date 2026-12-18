@@ -400,6 +400,26 @@ describe('App', () => {
     link.remove()
   })
 
+  it('counts a session that just blocked in the title and the Overview tab while the pointer holds the sidebar still', async () => {
+    const at = (state: AgentInsight['state']): AgentInsight => ({ session: 'cc-demo', agent: 'claude', state, since: NOW_EPOCH - 60, artifacts: [], commits: 0 })
+    let agents = [at('working')]
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents }))
+    render(<App />)
+    await flush()
+    fireEvent.click(sidebar().getByRole('button', { name: /^api/ }))
+    const nav = screen.getByRole('navigation', { name: 'sessions' })
+    fireEvent.mouseEnter(nav)
+    fireEvent.mouseMove(nav, { clientX: 30, clientY: 40 })
+    expect(document.title).toBe('api · devbox')
+    agents = [at('waiting')]
+    await advance(15100)
+    expect(sidebar().getByRole('heading', { name: /^Needs you/ })).toHaveTextContent('Needs you 1')
+    expect(within(sidebar().getByRole('group', { name: /^Working/ })).getByRole('button', { name: /^cc-demo → Needs you/ })).toBeInTheDocument()
+    expect(document.title).toBe('(1!) api · devbox')
+    expect(screen.getByRole('tab', { name: /Overview/ })).toHaveAccessibleDescription('1 needs you')
+  })
+
   it("starts a session that ended again in the folder and with the agent it last had, even after it left the session list", async () => {
     const posts: Array<{ url: string; body: unknown }> = []
     let rows = ROWS
