@@ -134,6 +134,19 @@ web_archive() {
   [[ "$(grep -A1 ' main — ' <<<"$output" | tail -1)" == "  ~ · stopped · 1 artifact |"* ]]
 }
 
+@test "swiftbar: a | in an archived record or a path cannot start menu parameters" {
+  raw_from_devbox "$REPO/web/test/fixtures/tmux-probe.txt"
+  stub_devbox 0
+  export DEVBOX_WEB_STATE="$BATS_TEST_TMPDIR/web"
+  mkdir -p "$DEVBOX_WEB_STATE"
+  printf 'stub-host\tmain\tstopped | bash=/usr/bin/true terminal=false\n' >"$DEVBOX_WEB_STATE/archived.tsv"
+  run "$PLUGIN_DIR/devbox-status.30s.sh"
+  [ "$status" -eq 0 ]
+  [[ "$(grep -A1 ' main — ' <<<"$output" | tail -1)" == "  ~ · stopped ¦ bash=/usr/bin/true terminal=false | sfcolor="* ]]
+  [[ "$(grep -A1 ' logs — ' <<<"$output" | tail -1)" == "  ~/logs¦archive | sfcolor="* ]]
+  [[ "$output" != *"| bash=/usr/bin/true"* ]]
+}
+
 @test "swiftbar: without a devbox web archive there is no archived: line" {
   raw_from_devbox "$REPO/web/test/fixtures/tmux-probe.txt"
   stub_devbox 0

@@ -73,7 +73,7 @@ archived_record() {
 
 now="$(date +%s)"
 row() {
-  local name att act bell cmd path d idle color icon short
+  local name att act bell cmd path d idle color icon short note
   IFS='|' read -r name att act bell cmd _ path <<<"$1"
 
   # Compact idle time
@@ -114,8 +114,10 @@ row() {
   # shellcheck disable=SC2088  # intentional display string, not a path to expand
   [ -z "$short" ] && short="~" || short="~/$short"
 
+  short="${short//|/¦}"
+  note="${2//|/¦}"
   echo "${icon} ${name} — ${cmd:-?} (${idle}) | sfcolor=${color} font=Menlo size=13"
-  echo "  ${short}${2:+ · $2} | sfcolor=#555555 font=Menlo size=11"
+  echo "  ${short}${note:+ · $note} | sfcolor=#555555 font=Menlo size=11"
 }
 
 stored=()
