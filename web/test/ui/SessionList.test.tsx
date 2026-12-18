@@ -288,6 +288,19 @@ describe('SessionList', () => {
     expect(document.querySelector('.session-moved')).toBeNull()
   })
 
+  it('names where a held row is going with the same words as the group it is going to', () => {
+    const working = new Map<string, AgentInsight>([['b', { session: 'b', agent: 'claude', artifacts: [], commits: 0, state: 'working', since: NOW - 60 }]])
+    const sessions = [session({ name: 'a', activityEpoch: NOW - 10 }), session({ name: 'b', cmd: 'claude' })]
+    const props = { sessions, now: NOW * 1000, seenAt: () => NOW - 3600, active: null, onAttach: vi.fn() }
+    const view = render(<SessionList insights={working} {...props} />)
+    fireEvent.mouseEnter(screen.getByRole('navigation'))
+    const done = new Map([['b', { ...working.get('b')!, state: 'ready' as const, turnAt: NOW - 5 }]])
+    view.rerender(<SessionList insights={done} {...props} />)
+    const held = within(screen.getByRole('group', { name: 'Working 0' })).getByRole('button', { name: /^b/ })
+    expect(held.querySelector('.session-moved')).toHaveTextContent('→ New since you looked')
+    expect(screen.getByRole('heading', { name: /^New since you looked/ })).toBeInTheDocument()
+  })
+
   it('lets go of a held layout when the window comes back after you were away, and holds again once the pointer moves', () => {
     const insight = (state: AgentInsight['state']) => new Map<string, AgentInsight>([['b', { session: 'b', agent: 'claude', artifacts: [], commits: 0, state, since: NOW - 60 }]])
     const sessions = [session({ name: 'a', activityEpoch: NOW - 10 }), session({ name: 'b', cmd: 'claude' })]

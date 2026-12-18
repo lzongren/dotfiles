@@ -39,7 +39,7 @@ const GROUPS: Array<{ lane: Lane; title: string }> = [
   { lane: 'parked', title: 'Idle over a week' },
 ]
 
-export const LANE_NAMES: Record<Lane, string> = { blocked: 'Needs you', working: 'Working', ready: 'New', recent: 'Recent', parked: 'Idle' }
+export const LANE_NAMES = Object.fromEntries(GROUPS.map(({ lane, title }) => [lane, title])) as Record<Lane, string>
 
 const STATES: Record<Tone, string> = { waiting: 'waiting', bell: 'bell', error: 'error', working: 'working', quiet: 'working, quiet', fresh: 'new', idle: '' }
 
