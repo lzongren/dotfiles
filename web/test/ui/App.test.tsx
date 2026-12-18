@@ -401,6 +401,25 @@ describe('App', () => {
     expect(document.title).toBe('(1!) stub-host · devbox')
   })
 
+  it('records how an archived session ended, its PRs and its artifact count, on its Archived row and on the server', async () => {
+    const box = marksServer()
+    const pr = { label: 'PR #201', url: 'https://git.example/acme/ci/pull/201', at: NOW_EPOCH - 60, first: NOW_EPOCH - 60, hits: 1, said: true, action: 'created' as const }
+    const issue = { label: 'ISSUE', url: 'https://git.example/acme/ci/issues/9', at: NOW_EPOCH - 60, first: NOW_EPOCH - 60, hits: 1, said: true }
+    const done: AgentInsight = { session: 'cc-demo', agent: 'claude', state: 'ready', askAt: NOW_EPOCH - 600, turnAt: NOW_EPOCH - 60, title: 'Flaky e2e', artifacts: [pr, issue], commits: 0 }
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [done] }))
+    render(<App />)
+    await flush()
+    fireEvent.contextMenu(sidebar().getByRole('button', { name: /^cc-demo/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Archive cc-demo' }))
+    await flush()
+    expect(box.marks.archive['stub-host:cc-demo']).toMatchObject({ on: true, result: 'PR #201 opened', prs: ['PR #201'], artifacts: 2 })
+    fireEvent.click(sidebar().getByRole('button', { name: /^Archived 1/ }))
+    const row = within(sidebar().getByRole('group', { name: /^Archived 1/ })).getByRole('button', { name: /^cc-demo/ })
+    expect(row).toHaveTextContent('PR #201 opened · 2 artifacts')
+    expect(row).toHaveAccessibleName(expect.stringContaining('archived: PR #201 opened · 2 artifacts'))
+  })
+
   it('archives a session from its details pane and restores it from the Archived group without a right-click', async () => {
     const waiting: AgentInsight = { session: 'cc-demo', agent: 'claude', state: 'waiting', title: 'Fix flaky retry test', artifacts: [], commits: 0 }
     fetchMock.mockImplementation(async () => response(okBody(ROWS)))

@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createApp, type App } from '../../server/index.js'
-import { mergeMarks, parseMarks } from '../../src/shared/marks.js'
+import { archivedLines, mergeMarks, parseMarks, recordText } from '../../src/shared/marks.js'
 
 const stubsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../stubs')
 
@@ -29,6 +29,29 @@ describe('archive and seen marks', () => {
     })
     expect(Object.keys(marks!.archive)).toEqual(['h:ok'])
     expect(marks!.seen).toEqual({ since: 1, sessions: { ok: 2 } })
+  })
+
+  it("keeps an archived session's last result, PRs and artifact count, and drops values that are not plain", () => {
+    const marks = parseMarks({
+      archive: {
+        'h:ci': { at: 1, on: true, result: 'PR #201 opened', prs: ['PR #201'], artifacts: 1 },
+        'h:fix': { at: 1, on: true, result: 'stopped\u001b[2J', prs: ['PR #184', 'rm -rf', 7], artifacts: -2 },
+      },
+    })!
+    expect(marks.archive['h:ci']).toEqual({ at: 1, on: true, result: 'PR #201 opened', prs: ['PR #201'], artifacts: 1 })
+    expect(marks.archive['h:fix']).toEqual({ at: 1, on: true, prs: ['PR #184'] })
+  })
+
+  it('reads a record as one line, naming each PR once', () => {
+    expect(recordText({ at: 1, on: true, result: 'PR #201 opened', prs: ['PR #201', 'PR #20'], artifacts: 3 })).toBe('PR #201 opened · PR #20 · 3 artifacts')
+    expect(recordText({ at: 1, on: true, result: 'stopped', prs: [], artifacts: 1 })).toBe('stopped · 1 artifact')
+    expect(recordText({ at: 1, on: true, result: 'stopped', artifacts: 0 })).toBe('stopped')
+    expect(recordText({ at: 1, on: true })).toBe('')
+  })
+
+  it('writes the record after the host and name for the shell surfaces', () => {
+    const marks = parseMarks({ archive: { 'h:ci': { at: 1, on: true, result: 'PR #201 opened', prs: ['PR #201'], artifacts: 1 }, 'h:old': { at: 1, on: false, result: 'stopped' } } })!
+    expect(archivedLines(marks)).toBe('h\tci\tPR #201 opened · 1 artifact\n')
   })
 
   it('refuses a body that is not marks', () => {

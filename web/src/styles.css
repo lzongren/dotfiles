@@ -753,6 +753,21 @@ kbd {
   color: var(--danger);
 }
 
+.session:has(.session-record) {
+  padding-block: 4px;
+}
+
+.session-record {
+  flex-basis: 100%;
+  min-width: 0;
+  padding-left: 22px;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .session-why-title {
   color: var(--dim);
   font-weight: 400;

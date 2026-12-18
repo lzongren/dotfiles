@@ -67,6 +67,7 @@ export function SessionList({
   onAttach,
   archived = new Set(),
   returned = new Set(),
+  records = new Map(),
   onArchive,
 }: {
   sessions: Session[]
@@ -77,6 +78,7 @@ export function SessionList({
   onAttach: (name: string) => void
   archived?: Set<string>
   returned?: Set<string>
+  records?: Map<string, string>
   onArchive?: (name: string, on: boolean) => void
 }) {
   const id = useId()
@@ -142,6 +144,7 @@ export function SessionList({
     const verb = verbOf(tone, insight)
     const bell = s.bell && tone !== 'bell'
     const outcome = outcomeOf(insight, lanes.get(s.name) ?? 'recent')
+    const record = restore ? records.get(s.name) : undefined
     const age = <span className="session-idle">{tone === 'quiet' ? `quiet ${ago(now, heardAt(s, insight))}` : ago(now, changeMark(s, insight))}</span>
     return (
       <li key={s.name} className={restore ? 'session-stored' : undefined}>
@@ -207,12 +210,18 @@ export function SessionList({
               ) : null}
             </span>
           ) : null}
+          {record ? (
+            <span className="session-record" aria-hidden="true">
+              {record}
+            </span>
+          ) : null}
           <span className="visually-hidden">
             {STATES[tone] && !why ? `, ${STATES[tone]}` : ''}
             {outcome ? `, ${outcome}` : ''}
             {returned.has(s.name) ? ', archived' : ''}
             {bell ? ', bell' : ''}
             {s.attached ? ', attached' : ''}, {info.text}
+            {record ? `, archived: ${record}` : ''}
           </span>
         </button>
         {restore && onArchive ? (

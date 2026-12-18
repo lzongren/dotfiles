@@ -3,6 +3,9 @@ import { isValidHost } from './validate.js'
 export interface ArchiveMark {
   at: number
   on: boolean
+  result?: string
+  prs?: string[]
+  artifacts?: number
 }
 
 export interface SeenMarks {
@@ -18,6 +21,8 @@ export interface Marks {
 export const MARKS_MAX = 5000
 
 const NAME = /^[^\u0000-\u001f\u007f:]{1,128}$/
+const PLAIN = /^[^\u0000-\u001f\u007f]{1,120}$/
+const PR = /^PR #\d{1,9}$/
 
 function stamp(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
@@ -37,7 +42,19 @@ export function splitKey(key: string): { host: string; name: string } | null {
 function archiveMark(value: unknown): ArchiveMark | null {
   if (stamp(value)) return { at: value, on: true }
   if (!record(value) || !stamp(value.at) || typeof value.on !== 'boolean') return null
-  return { at: value.at, on: value.on }
+  const mark: ArchiveMark = { at: value.at, on: value.on }
+  if (typeof value.result === 'string' && PLAIN.test(value.result)) mark.result = value.result
+  const prs = Array.isArray(value.prs) ? value.prs.filter((pr): pr is string => typeof pr === 'string' && PR.test(pr)).slice(0, 20) : []
+  if (prs.length) mark.prs = prs
+  if (Number.isInteger(value.artifacts) && (value.artifacts as number) >= 0 && (value.artifacts as number) <= 100000) mark.artifacts = value.artifacts as number
+  return mark
+}
+
+export function recordText(mark: ArchiveMark): string {
+  const result = mark.result ?? ''
+  const prs = (mark.prs ?? []).filter((pr) => !new RegExp(`#${pr.slice(4)}\\b`).test(result))
+  const count = mark.artifacts ? `${mark.artifacts} artifact${mark.artifacts === 1 ? '' : 's'}` : ''
+  return [result, ...prs, count].filter(Boolean).join(' · ')
 }
 
 export function parseMarks(raw: unknown): Marks | null {
@@ -72,9 +89,9 @@ export function mergeMarks(base: Marks, incoming: Marks): Marks {
 export function archivedLines(marks: Marks): string {
   return Object.entries(marks.archive)
     .filter(([, mark]) => mark.on)
-    .map(([key]) => {
+    .map(([key, mark]) => {
       const { host, name } = splitKey(key)!
-      return `${host}\t${name}\t\n`
+      return `${host}\t${name}\t${recordText(mark)}\n`
     })
     .join('')
 }

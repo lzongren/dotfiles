@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { explain, getInsights, getMarks, getSessions, postMarks, reviveSession, type ApiResult } from './api'
 import type { AgentInsight, SessionsResponse } from './shared/types'
-import { mergeMarks, parseMarks, type ArchiveMark } from './shared/marks'
-import { adoptSeen, changeMark, laneOf, loadSeen, markSeen, seenMarks, type Lane } from './insights'
+import { mergeMarks, parseMarks, recordText, type ArchiveMark } from './shared/marks'
+import { adoptSeen, artifactName, changeMark, laneOf, loadSeen, markSeen, outcomeOf, seenMarks, type Lane } from './insights'
 import { usePoll } from './poll'
 import { initToken } from './token'
 import { ConnectionStatus, INSIGHTS_STALE_MS, type Cause, type Failure } from './components/ConnectionStatus'
@@ -273,7 +273,15 @@ export function App() {
   const shown = (data?.sessions ?? []).filter((s) => !archived.has(s.name))
   const setArchived = (name: string, on: boolean) => {
     const stored = storedArchive()
-    const next = { ...stored, [`${host}:${name}`]: { at: Math.max(Date.now(), (stored[`${host}:${name}`]?.at ?? 0) + 1), on } }
+    const mark: ArchiveMark = { at: Math.max(Date.now(), (stored[`${host}:${name}`]?.at ?? 0) + 1), on }
+    const session = data?.sessions.find((s) => s.name === name)
+    const insight = insights.get(name)
+    if (on && session && insight) {
+      const result = outcomeOf(insight, laneOf(session, insight, seenAt(name), now))
+      const prs = insight.artifacts.filter((a) => /\/pull\/\d+/.test(a.url)).map(artifactName)
+      Object.assign(mark, { ...(result ? { result } : {}), ...(prs.length ? { prs } : {}), artifacts: insight.artifacts.length })
+    }
+    const next = { ...stored, [`${host}:${name}`]: mark }
     setArchive(next)
     if (on) closeTerminal(name)
     storeArchive(next)
@@ -366,6 +374,7 @@ export function App() {
             onAttach={openTerminal}
             archived={archived}
             returned={returned}
+            records={new Map([...archived].map((name) => [name, recordText(archive[`${host}:${name}`])]))}
             onArchive={setArchived}
           />
         </div>
