@@ -8,7 +8,6 @@ import {
   applySecurityHeaders,
   bearerToken,
   hostAllowed,
-  mintToken,
   originAllowed,
   tokenMatches,
 } from './auth.js'
@@ -29,7 +28,7 @@ import { listWorkspaces } from './workspaces.js'
 import { createSessionSource, RemoteUnreachableError } from './sessions.js'
 import { attachTerminalServer } from './terminal.js'
 import { serveStatic } from './static.js'
-import { removeState, writeState } from './state.js'
+import { keptToken, removeState, writeState } from './state.js'
 
 export interface AppOptions {
   port: number
@@ -56,7 +55,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 export async function createApp(opts: AppOptions): Promise<App> {
   const config = await loadConfig(opts.bin)
-  const token = mintToken()
+  const token = keptToken(opts.stateDir)
   const getSessions = createSessionSource(config.host, () => statusRaw(opts.bin))
   const probePath = path.resolve(opts.distRoot, '../probe/agent-probe.py')
   const getInsights = createInsightsSource(async () =>
