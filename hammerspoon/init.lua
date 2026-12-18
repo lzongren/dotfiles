@@ -256,51 +256,50 @@ local function drawWidget(sessions, reachable)
         }),
         frame = {x = 14, y = headerH + padY + (i - 1) * lineH + 12, w = widgetW - 28, h = 16},
       })
-      goto continue
-    end
-    local idle = ago(now, s.activity)
-    local idleSec = now - s.activity
-    local color
-    if s.bell then
-      color = bellColor -- needs attention: bright yellow
-    elseif s.attached and idleSec < 3600 then
-      color = greenColor
-    elseif s.attached then
-      color = orangeColor
     else
-      color = grayColor
+      local idle = ago(now, s.activity)
+      local idleSec = now - s.activity
+      local color
+      if s.bell then
+        color = bellColor -- needs attention: bright yellow
+      elseif s.attached and idleSec < 3600 then
+        color = greenColor
+      elseif s.attached then
+        color = orangeColor
+      else
+        color = grayColor
+      end
+
+      local icon
+      if s.bell then
+        icon = "🔔"
+      elseif s.attached then
+        icon = "●"
+      else
+        icon = "○"
+      end
+      local yPos = headerH + padY + (i - 1) * lineH
+
+      -- Session name line
+      canvas:appendElements({
+        type = "text",
+        text = hs.styledtext.new(icon .. " " .. s.name .. "  " .. (s.cmd ~= "" and s.cmd or "shell") .. " · " .. idle, {
+          font = {name = "Menlo", size = 12},
+          color = color,
+        }),
+        frame = {x = 14, y = yPos, w = widgetW - 28, h = 16},
+      })
+
+      -- Path line
+      canvas:appendElements({
+        type = "text",
+        text = hs.styledtext.new("  " .. shortenPath(s.path) .. ((s.record and s.record ~= "") and (" · " .. s.record) or ""), {
+          font = {name = "Menlo", size = 10},
+          color = pathColor,
+        }),
+        frame = {x = 14, y = yPos + 17, w = widgetW - 28, h = 14},
+      })
     end
-
-    local icon
-    if s.bell then
-      icon = "🔔"
-    elseif s.attached then
-      icon = "●"
-    else
-      icon = "○"
-    end
-    local yPos = headerH + padY + (i - 1) * lineH
-
-    -- Session name line
-    canvas:appendElements({
-      type = "text",
-      text = hs.styledtext.new(icon .. " " .. s.name .. "  " .. (s.cmd ~= "" and s.cmd or "shell") .. " · " .. idle, {
-        font = {name = "Menlo", size = 12},
-        color = color,
-      }),
-      frame = {x = 14, y = yPos, w = widgetW - 28, h = 16},
-    })
-
-    -- Path line
-    canvas:appendElements({
-      type = "text",
-      text = hs.styledtext.new("  " .. shortenPath(s.path) .. ((s.record and s.record ~= "") and (" · " .. s.record) or ""), {
-        font = {name = "Menlo", size = 10},
-        color = pathColor,
-      }),
-      frame = {x = 14, y = yPos + 17, w = widgetW - 28, h = 14},
-    })
-    ::continue::
   end
 
   canvas:mouseCallback(function(_c, msg, _id, _x, y) -- luacheck: no unused args
