@@ -21,15 +21,15 @@ Reload config at any time from inside Ghostty: **Cmd+Shift+R**
 
 ## Font
 
-Uses [Hack Nerd Font](https://www.nerdfonts.com/font-downloads) — same as the MacVim setup.
+Uses [JetBrains Mono Nerd Font](https://www.nerdfonts.com/font-downloads) at 14pt.
 
 ```bash
-brew install --cask font-hack-nerd-font
+brew install --cask font-jetbrains-mono-nerd-font
 ```
 
 ## Theme
 
-**Tomorrow Night Bright** — matches the MacVim color scheme. Ships built-in with Ghostty.
+**Catppuccin Latte** in light mode and **Catppuccin Mocha** in dark mode, switching with the system. Both ship built-in with Ghostty.
 
 ## Keybindings
 
