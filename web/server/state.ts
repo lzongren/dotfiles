@@ -9,12 +9,16 @@ export interface ServerState {
   version: string
 }
 
-export function writeState(dir: string, state: ServerState): void {
-  mkdirSync(dir, { recursive: true })
-  const file = path.join(dir, 'state.json')
-  const tmp = `${file}.tmp`
-  writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 })
+function replaceFile(dir: string, file: string, text: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const tmp = `${file}.${process.pid}.tmp`
+  rmSync(tmp, { force: true })
+  writeFileSync(tmp, text, { mode: 0o600, flag: 'wx' })
   renameSync(tmp, file)
+}
+
+export function writeState(dir: string, state: ServerState): void {
+  replaceFile(dir, path.join(dir, 'state.json'), JSON.stringify(state))
 }
 
 export function removeState(dir: string, ownPid: number): void {
@@ -50,10 +54,6 @@ export function keptToken(dir: string): string {
   const kept = readKeptToken(file, now)
   if (kept) return kept
   const token = mintToken()
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const tmp = `${file}.${process.pid}.tmp`
-  rmSync(tmp, { force: true })
-  writeFileSync(tmp, JSON.stringify({ token, minted: now }), { mode: 0o600, flag: 'wx' })
-  renameSync(tmp, file)
+  replaceFile(dir, file, JSON.stringify({ token, minted: now }))
   return token
 }
