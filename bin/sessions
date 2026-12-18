@@ -267,6 +267,7 @@ fi
 # every remote session at login. The config file is the real "remote configured"
 # signal and its presence does not depend on PATH ordering.
 DEVBOX_CONFIG="${DEVBOX_CONFIG:-$HOME/.config/devbox/config}"
+remote_stamp=""
 if [[ "$SHOW_REMOTE" == "true" && -f "$DEVBOX_CONFIG" ]]; then
   if [[ "$MOTD" == "true" ]]; then
     cache_age=-1
@@ -277,6 +278,13 @@ if [[ "$SHOW_REMOTE" == "true" && -f "$DEVBOX_CONFIG" ]]; then
         while IFS= read -r line; do
           [[ -n "$line" ]] && entries+=("$line")
         done <"$REMOTE_CACHE"
+        if ((cache_age < 60)); then
+          remote_stamp="remote as of just now"
+        else
+          remote_stamp="remote as of $(ago "$cache_mtime") ago"
+        fi
+      else
+        remote_stamp="remote list is $(ago "$cache_mtime") old, not shown"
       fi
     fi
 
@@ -360,7 +368,7 @@ if [[ -z "${sorted[0]+x}" ]]; then
 fi
 
 if [[ "$MOTD" == "true" ]]; then
-  printf '%s⚡ Recent agent sessions:%s\n' "$B" "$Z"
+  printf '%s⚡ Recent agent sessions:%s%s\n' "$B" "$Z" "${remote_stamp:+  ${D}${remote_stamp}${Z}}"
 else
   printf '%s%-8s %-10s %-5s %-24s %s%s\n' "$B" "TYPE" "STATUS" "AGO" "NAME" "PATH" "$Z"
 fi

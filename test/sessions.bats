@@ -262,3 +262,41 @@ claude_session() {
   [[ "$detached" == *$'\033[2m○'* ]]
   [[ "$detached" != *$'\033[33m'* ]]
 }
+
+# Args: seconds ago to set as the remote cache mtime
+age_cache() {
+  local ts=$(( NOW - $1 )) stamp
+  stamp="$(date -r "$ts" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$ts" +%Y%m%d%H%M.%S)"
+  mkdir -p "$MOCK_HOME/.cache/sessions"
+  printf 'devbox|detached|%s|remote-aged||mock-dev\n' "$NOW" > "$MOCK_HOME/.cache/sessions/remote-entries"
+  touch -t "$stamp" "$MOCK_HOME/.cache/sessions/remote-entries"
+}
+
+@test "motd says how old its remote list is" {
+  age_cache 250
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == *"agent sessions:"*"remote as of 4m ago" ]]
+  [[ "$output" == *"remote-aged"* ]]
+}
+
+@test "motd says a remote list under a minute old is current" {
+  age_cache 5
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == *"remote as of just now" ]]
+}
+
+@test "motd says when its remote list is too old to show" {
+  age_cache $(( 2 * 86400 + 60 ))
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == *"remote list is 2d old, not shown" ]]
+  [[ "$output" != *"remote-aged"* ]]
+}
+
+@test "motd without a remote cache prints no remote age" {
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"remote as of"* && "$output" != *"remote list is"* ]]
+}
