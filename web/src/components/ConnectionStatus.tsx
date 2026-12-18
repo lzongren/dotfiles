@@ -56,12 +56,12 @@ function titleOf(cause: Cause, host: string): string {
 const age = (now: number, at: number) => ago(now, Math.floor(at / 1000))
 const secs = (ms: number) => `${Math.max(0, Math.round(ms / 1000))}s`
 
-function nextTry(feed: Feed, now: number): string {
+function nextTry(feed: Feed, now: number, cause?: Cause): string {
   if (feed.pendingSince !== null) {
     const waited = now - feed.pendingSince
     return waited >= SLOW_MS ? `Trying again, no answer for ${secs(waited)}…` : 'Trying again…'
   }
-  if (feed.nextAt === null) return 'Not retrying on its own.'
+  if (feed.nextAt === null) return cause === 'auth' ? 'Waiting for a fresh link from devbox web.' : 'Not retrying on its own.'
   const left = feed.nextAt - now
   return left > 500 ? `Retrying in ${Math.ceil(left / 1000)}s.` : 'Trying again…'
 }
@@ -109,7 +109,7 @@ function noticeOf(sessions: Feed, insights: Feed, agentStates: boolean, host: st
       tone: 'warn',
       title,
       state: sessions.okAt === null ? 'No sessions loaded yet.' : `Showing sessions as of ${age(now, sessions.okAt)} ago.`,
-      next: `${nextTry(sessions, now)}${failingFor}`,
+      next: `${nextTry(sessions, now, failure.cause)}${failingFor}`,
       hint: HINTS[failure.cause],
       detail: failure.cause === 'remote' || failure.cause === 'probe' ? failure.message : undefined,
       retry: sessions.pendingSince !== null ? undefined : failure.cause === 'auth' ? 'Check again' : 'Retry now',
