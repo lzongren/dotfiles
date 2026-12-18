@@ -373,8 +373,25 @@ else
   printf '%s%-8s %-10s %-5s %-24s %s%s\n' "$B" "TYPE" "STATUS" "AGO" "NAME" "PATH" "$Z"
 fi
 
-for e in "${sorted[@]+"${sorted[@]}"}"; do
-  IFS='|' read -r type status ts name cwd extra <<<"$e"
+WEB_ARCHIVE="${DEVBOX_WEB_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devbox/web}/archived.tsv"
+web_archive=""
+[[ -r "$WEB_ARCHIVE" ]] && web_archive="$(cat "$WEB_ARCHIVE" 2>/dev/null)" || true
+
+archived_record() {
+  local h n r
+  [[ -n "$web_archive" ]] || return 1
+  while IFS=$'\t' read -r h n r; do
+    if [[ "$h" == "$1" && "$n" == "$2" ]]; then
+      printf '%s' "${r//[[:cntrl:]]/}"
+      return 0
+    fi
+  done <<<"$web_archive"
+  return 1
+}
+
+print_row() {
+  local type status ts name cwd extra sc age display_path
+  IFS='|' read -r type status ts name cwd extra <<<"$1"
 
   # Color by status
   case "$status" in
@@ -390,5 +407,22 @@ for e in "${sorted[@]+"${sorted[@]}"}"; do
   # Truncate name
   [[ ${#name} -gt 24 ]] && name="${name:0:21}..."
 
-  printf '%-8s %s %-9s %-5s %-24s %s\n' "$type" "$sc" "$status" "$age" "$name" "${D}${display_path}${Z}"
+  printf '%-8s %s %-9s %-5s %-24s %s\n' "$type" "$sc" "$status" "$age" "$name" "${D}${display_path}${2:+  · $2}${Z}"
+}
+
+stored=()
+for e in "${sorted[@]+"${sorted[@]}"}"; do
+  IFS='|' read -r type _ _ name _ extra <<<"$e"
+  if [[ "$type" == "devbox" ]] && record="$(archived_record "$extra" "$name")"; then
+    stored+=("$e"$'\t'"$record")
+  else
+    print_row "$e"
+  fi
 done
+
+if [[ -n "${stored[0]+x}" ]]; then
+  printf '%sarchived:%s\n' "$D" "$Z"
+  for e in "${stored[@]}"; do
+    print_row "${e%%$'\t'*}" "${e#*$'\t'}"
+  done
+fi

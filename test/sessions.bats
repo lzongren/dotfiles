@@ -300,3 +300,27 @@ age_cache() {
   [ "$status" -eq 0 ]
   [[ "$output" != *"remote as of"* && "$output" != *"remote list is"* ]]
 }
+
+@test "motd lists sessions archived in devbox web last, under archived:, with what they left" {
+  mkdir -p "$MOCK_HOME/.cache/sessions" "$MOCK_HOME/.cache/devbox/web"
+  cat > "$MOCK_HOME/.cache/sessions/remote-entries" <<EOF2
+devbox|detached|$NOW|copy||mock-dev
+devbox|detached|$((NOW - 60))|ci||mock-dev
+devbox|detached|$((NOW - 120))|fix||mock-dev
+EOF2
+  printf 'mock-dev\tcopy\tstopped · 1 artifact\nother-host\tfix\t\n' > "$MOCK_HOME/.cache/devbox/web/archived.tsv"
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  rows="$(grep -n -E ' (copy|ci|fix) |^archived:' <<<"$output" | cut -d: -f2- | awk '{print ($1 == "archived:") ? "archived:" : $5}' | tr '\n' ' ')"
+  [ "$rows" = "ci fix archived: copy " ]
+  [[ "$(grep ' copy ' <<<"$output")" == *"stopped · 1 artifact" ]]
+}
+
+@test "motd without a devbox web archive prints no archived: line" {
+  mkdir -p "$MOCK_HOME/.cache/sessions"
+  printf 'devbox|detached|%s|copy||mock-dev\n' "$NOW" > "$MOCK_HOME/.cache/sessions/remote-entries"
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" copy "* ]]
+  [[ "$output" != *"archived:"* ]]
+}
