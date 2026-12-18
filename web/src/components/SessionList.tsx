@@ -66,6 +66,7 @@ export function SessionList({
   active,
   onAttach,
   archived = new Set(),
+  returned = new Set(),
   onArchive,
 }: {
   sessions: Session[]
@@ -75,6 +76,7 @@ export function SessionList({
   active: string | null
   onAttach: (name: string) => void
   archived?: Set<string>
+  returned?: Set<string>
   onArchive?: (name: string, on: boolean) => void
 }) {
   const id = useId()
@@ -175,6 +177,11 @@ export function SessionList({
               {outcome}
             </span>
           ) : null}
+          {returned.has(s.name) ? (
+            <span className="session-outcome" data-outcome="stopped" aria-hidden="true">
+              archived
+            </span>
+          ) : null}
           {bell ? (
             <span className="session-bell">
               <Icon name="bell" size={14} />
@@ -203,6 +210,7 @@ export function SessionList({
           <span className="visually-hidden">
             {STATES[tone] && !why ? `, ${STATES[tone]}` : ''}
             {outcome ? `, ${outcome}` : ''}
+            {returned.has(s.name) ? ', archived' : ''}
             {bell ? ', bell' : ''}
             {s.attached ? ', attached' : ''}, {info.text}
           </span>

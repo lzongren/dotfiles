@@ -265,7 +265,11 @@ export function App() {
   }, [retry])
 
   const host = data?.host ?? ''
-  const archived = new Set((data?.sessions ?? []).filter((s) => archive[`${host}:${s.name}`]?.on).map((s) => s.name))
+  const put = (data?.sessions ?? []).filter((s) => archive[`${host}:${s.name}`]?.on)
+  const blockedSince = (s: (typeof put)[number]) =>
+    laneOf(s, insights.get(s.name), seenAt(s.name), now) === 'blocked' && changeMark(s, insights.get(s.name)) * 1000 > archive[`${host}:${s.name}`].at
+  const returned = new Set(put.filter(blockedSince).map((s) => s.name))
+  const archived = new Set(put.filter((s) => !returned.has(s.name)).map((s) => s.name))
   const shown = (data?.sessions ?? []).filter((s) => !archived.has(s.name))
   const setArchived = (name: string, on: boolean) => {
     const stored = storedArchive()
@@ -361,6 +365,7 @@ export function App() {
             active={activeTab}
             onAttach={openTerminal}
             archived={archived}
+            returned={returned}
             onArchive={setArchived}
           />
         </div>

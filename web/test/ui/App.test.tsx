@@ -382,6 +382,25 @@ describe('App', () => {
     expect(box.marks.archive['stub-host:api']).toMatchObject({ on: true })
   })
 
+  it('brings an archived session back to Needs you, the Overview and the title when it blocks after you archived it', async () => {
+    const done: AgentInsight = { session: 'cc-demo', agent: 'claude', state: 'ready', turnAt: NOW_EPOCH - 60, title: 'Fix flaky retry test', artifacts: [], commits: 0 }
+    fetchMock.mockImplementation(async () => response(okBody(ROWS)))
+    insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [done] }))
+    render(<App />)
+    await flush()
+    fireEvent.contextMenu(sidebar().getByRole('button', { name: /^cc-demo/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Archive cc-demo' }))
+    await flush()
+    expect(sidebar().queryByRole('button', { name: /^cc-demo/ })).toBeNull()
+    insightsMock.mockImplementation(async () => response({ fetchedAt: Date.now(), agents: [{ ...done, state: 'waiting', waitingFor: 'question', turnAt: NOW_EPOCH + 5 }] }))
+    await advance(15000)
+    const needs = within(sidebar().getByRole('group', { name: /^Needs you 1/ }))
+    expect(needs.getByRole('button', { name: /^cc-demo/ })).toHaveAccessibleName(expect.stringContaining('archived'))
+    expect(needs.getByText('archived')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'overview' })).toHaveTextContent('Fix flaky retry test')
+    expect(document.title).toBe('(1!) stub-host · devbox')
+  })
+
   it('archives a session from its details pane and restores it from the Archived group without a right-click', async () => {
     const waiting: AgentInsight = { session: 'cc-demo', agent: 'claude', state: 'waiting', title: 'Fix flaky retry test', artifacts: [], commits: 0 }
     fetchMock.mockImplementation(async () => response(okBody(ROWS)))
