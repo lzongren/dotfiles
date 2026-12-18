@@ -21,7 +21,7 @@ export interface Marks {
 export const MARKS_MAX = 5000
 
 const NAME = /^[^\u0000-\u001f\u007f:]{1,128}$/
-const PLAIN = /^[^\u0000-\u001f\u007f]{1,120}$/
+const RESULT = /^(stopped|PR #\d{1,9}(, #\d{1,9}){0,19} opened)$/
 const PR = /^PR #\d{1,9}$/
 
 function stamp(value: unknown): value is number {
@@ -43,7 +43,7 @@ function archiveMark(value: unknown): ArchiveMark | null {
   if (stamp(value)) return { at: value, on: true }
   if (!record(value) || !stamp(value.at) || typeof value.on !== 'boolean') return null
   const mark: ArchiveMark = { at: value.at, on: value.on }
-  if (typeof value.result === 'string' && PLAIN.test(value.result)) mark.result = value.result
+  if (typeof value.result === 'string' && RESULT.test(value.result)) mark.result = value.result
   const prs = Array.isArray(value.prs) ? value.prs.filter((pr): pr is string => typeof pr === 'string' && PR.test(pr)).slice(0, 20) : []
   if (prs.length) mark.prs = prs
   if (Number.isInteger(value.artifacts) && (value.artifacts as number) >= 0 && (value.artifacts as number) <= 100000) mark.artifacts = value.artifacts as number

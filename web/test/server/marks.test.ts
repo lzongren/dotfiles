@@ -42,6 +42,12 @@ describe('archive and seen marks', () => {
     expect(marks.archive['h:fix']).toEqual({ at: 1, on: true, prs: ['PR #184'] })
   })
 
+  it('keeps a result only when it is an outcome the dashboard writes, so it cannot carry menu bar syntax', () => {
+    const results = ['stopped', 'PR #201 opened', 'PR #12, #13 opened', 'stopped | bash=/bin/sh param1=-c', 'PR #1 opened | terminal=false', 'PR #1 opened\u202e', 'shipped', 'PR #x opened']
+    const marks = parseMarks({ archive: Object.fromEntries(results.map((result, i) => [`h:s${i}`, { at: 1, on: true, result }])) })!
+    expect(Object.values(marks.archive).map((mark) => mark.result ?? null)).toEqual(['stopped', 'PR #201 opened', 'PR #12, #13 opened', null, null, null, null, null])
+  })
+
   it('reads a record as one line, naming each PR once', () => {
     expect(recordText({ at: 1, on: true, result: 'PR #201 opened', prs: ['PR #201', 'PR #20'], artifacts: 3 })).toBe('PR #201 opened · PR #20 · 3 artifacts')
     expect(recordText({ at: 1, on: true, result: 'stopped', prs: [], artifacts: 1 })).toBe('stopped · 1 artifact')
@@ -125,6 +131,13 @@ describe('marks API', () => {
 
   it('lists only archived sessions, one host and name per line, for the shell surfaces', async () => {
     expect(readFileSync(path.join(stateDir, 'archived.tsv'), 'utf8')).toBe('stub-host\tci\t\n')
+  })
+
+  it('writes no menu bar syntax into the shell file, whatever a token holder posts', async () => {
+    await call({ method: 'POST', body: { archive: { 'stub-host:menu': { at: 1700000003000, on: true, result: 'stopped | bash=/usr/bin/true terminal=false' } } } })
+    const lines = readFileSync(path.join(stateDir, 'archived.tsv'), 'utf8')
+    expect(lines).toContain('stub-host\tmenu\t\n')
+    expect(lines).not.toContain('|')
   })
 
   it('reads a damaged state file as empty instead of failing', async () => {
