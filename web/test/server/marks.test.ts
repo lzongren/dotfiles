@@ -31,6 +31,16 @@ describe('archive and seen marks', () => {
     expect(marks!.seen).toEqual({ since: 1, sessions: { ok: 2 } })
   })
 
+  it('drops names with C1 controls or direction overrides, which could spoof text in a menu', () => {
+    const bad = ['x\u0085y', 'x\u009b', 'cop\u202ey', 'a\u200fb', 'a\u2066b', 'a\u202ab']
+    const marks = parseMarks({
+      archive: Object.fromEntries([...bad, 'ok-name'].map((name) => [`h:${name}`, { at: 1, on: true }])),
+      seen: { since: 1, sessions: Object.fromEntries([...bad, 'ok-name'].map((name) => [name, 2])) },
+    })!
+    expect(Object.keys(marks.archive)).toEqual(['h:ok-name'])
+    expect(Object.keys(marks.seen!.sessions)).toEqual(['ok-name'])
+  })
+
   it("keeps an archived session's last result, PRs and artifact count, and drops values that are not plain", () => {
     const marks = parseMarks({
       archive: {

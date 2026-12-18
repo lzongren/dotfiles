@@ -20,7 +20,7 @@ export interface Marks {
 
 export const MARKS_MAX = 5000
 
-const NAME = /^[^\u0000-\u001f\u007f:]{1,128}$/
+const NAME = /^[^\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069:]{1,128}$/
 const RESULT = /^(stopped|PR #\d{1,9}(, #\d{1,9}){0,19} opened)$/
 const PR = /^PR #\d{1,9}$/
 
