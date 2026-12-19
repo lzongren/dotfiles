@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -33,6 +34,10 @@ LINK_KINDS = ["cr", "pr", "pipeline", "ticket", "slack"]
 MAX_LINKS = 10
 # tmux refuses a new-session command over about 16 KB.
 TEXT_MAX = 10000
+ITEM_MAX = 200
+TMUX_TIMEOUT = 10.0
+RUNNER_FRESH_MIN = 10
+DISPATCH_TTL_S = 3600
 SET_FIELDS = ("title", "folder", "status", "note", "flagged", "due", "defer", "phase", "owner")
 STEP_FIELDS = ("title", "state", "due", "need", "kind", "session", "rec", "answer", "waiting_on")
 STEP_TEXT = ("need", "rec", "answer", "checked")
@@ -491,7 +496,125 @@ def cmd_projects(args: argparse.Namespace) -> int:
 
 def has_session(name: str) -> bool:
     argv = [tmux(), "has-session", "-t", "=" + name]
-    return subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
+    done = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL, timeout=TMUX_TIMEOUT)
+    return done.returncode == 0
+
+
+def shade_env(
+    item: str, project: Optional[str], step: Optional[str], settings: Optional[str], role: str
+) -> Dict[str, str]:
+    env = {"FLEET_ITEM": item, "FLEET_ROLE": role}
+    if project:
+        env["FLEET_PROJECT"] = project
+    if step:
+        env["FLEET_STEP"] = step
+    if settings:
+        env["FLEET_WORKER_SETTINGS"] = settings
+    # A tmux server that launchd or cron started has no FLEET_* env: the hooks must write here.
+    env.update(FLEET_DIR=str(fl.fleet_dir()), FLEET_HOST=fl.host())
+    return env
+
+
+def start_shade(
+    name: str,
+    folder: str,
+    sid: str,
+    env: Dict[str, str],
+    settings: Optional[str],
+    text: str,
+    resume: Optional[str] = None,
+) -> None:
+    """Start claude in a new tmux session; no shell, and never a permission bypass flag."""
+    argv = [tmux(), "new-session", "-d", "-s", name, "-c", folder]
+    for key, value in env.items():
+        argv += ["-e", "{}={}".format(key, value)]
+    claude = os.environ.get("FLEET_CLAUDE", "claude")
+    argv += ["--", claude, "--resume" if resume else "--session-id", resume or sid, "-n", name]
+    if settings:
+        argv += ["--settings", settings]
+    # "--" so a task text that starts with "-" is the prompt, not a claude flag.
+    argv += ["--permission-mode", "auto", "--", text]
+    subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, timeout=TMUX_TIMEOUT)
+
+
+def heartbeats() -> Dict[str, fl.Row]:
+    out: Dict[str, fl.Row] = {}
+    for path in sorted((fl.fleet_dir() / "hosts").glob("*.json")):
+        try:
+            beat = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(beat, dict) and beat.get("id") == path.stem:
+            out[path.stem] = beat
+    return out
+
+
+def runner_age(beat: Optional[fl.Row]) -> Optional[float]:
+    at = stamp((beat or {}).get("at"))
+    return (datetime.utcnow() - at).total_seconds() / 60 if at else None
+
+
+def runner_host(name: str) -> str:
+    """The host id for --host: an id, or "mac" for the one host whose runner runs on macOS."""
+    beats = heartbeats()
+    known = ", ".join(sorted(beats)) or "none"
+    if name == "mac":
+        macs = [h for h, b in beats.items() if b.get("os") == "darwin"]
+        fresh = [h for h in macs if (runner_age(beats[h]) or 1e9) <= RUNNER_FRESH_MIN]
+        macs = fresh or macs
+        if len(macs) != 1:
+            sys.exit(
+                "fleet: --host mac matches {} runners; give an id: {}".format(len(macs), known)
+            )
+        name = macs[0]
+    if name == fl.host():
+        return name
+    age = runner_age(beats.get(name))
+    if age is None or age > RUNNER_FRESH_MIN:
+        since = "ever" if age is None else "{:.0f} min".format(age)
+        sys.exit(
+            "fleet: no runner on {} for {} (runners: {}): ask the user for the one-time install,"
+            " or to wake the Mac".format(name, since, known)
+        )
+    return name
+
+
+def home_folder(folder: str) -> str:
+    """A folder under $HOME as ~/rel, for a host whose home differs; else the absolute path."""
+    home = str(Path.home())
+    for base, path in ((home, folder), (os.path.realpath(home), os.path.realpath(folder))):
+        if path == base:
+            return "~"
+        if path.startswith(base.rstrip("/") + "/"):
+            return "~/" + path[len(base.rstrip("/")) + 1 :]
+    return folder
+
+
+def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str) -> int:
+    if not args.name:
+        sys.exit("fleet: --host {} needs --name".format(to))
+    if args.resume or args.role != "worker":
+        sys.exit("fleet: --host runs new workers only: no --resume or --role plead")
+    if len(args.item) > ITEM_MAX:
+        sys.exit("fleet: --item is over {} characters".format(ITEM_MAX))
+    sid = str(uuid.uuid4())
+    data = text.encode()
+    where = home_folder(folder)
+    # The runner checks the .txt and the busy step before it takes the row: the row goes last.
+    fl.write_file(fl.dispatch_path().with_suffix("") / (sid + ".txt"), data)
+    item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
+    item.update(state="dispatched", folder=where, at=fl.now())
+    item.setdefault("text", text)
+    fl.append(fl.inbox_path(), item)
+    if args.step:
+        fields = {"state": "busy", "session": sid, "folder": where, "name": args.name, "host": to}
+        fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
+    row: fl.Row = {"v": 1, "id": sid, "kind": "start", "to": to, "from": fl.host()}
+    row.update(item=args.item, folder=where, name=args.name, project=args.project or "")
+    row.update(step=args.step or "", sha=hashlib.sha256(data).hexdigest(), at=fl.now())
+    fl.append(fl.dispatch_path(), row)
+    print(sid)
+    return 0
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
@@ -519,8 +642,6 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         ran = (step or {}).get("folder")
         if args.resume and ran and ran != folder:
             sys.exit("fleet: step {} ran in {}; resume there".format(args.step, ran))
-    if args.name and has_session(args.name):
-        sys.exit("fleet: tmux session {} exists".format(args.name))
     text = args.text
     if args.text_file is not None:
         try:
@@ -529,6 +650,11 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             sys.exit("fleet: cannot read --text-file: {}".format(exc))
     if len(text.encode()) > TEXT_MAX:
         sys.exit("fleet: prompt is over {} bytes (tmux limit)".format(TEXT_MAX))
+    to = runner_host(args.host) if args.host else fl.host()
+    if to != fl.host():
+        return dispatch_remote(args, to, folder, text)
+    if args.name and has_session(args.name):
+        sys.exit("fleet: tmux session {} exists".format(args.name))
     os.makedirs(folder, exist_ok=True)
     name = args.name
     if not name:
@@ -537,22 +663,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         while has_session(name):
             name, n = "{}-{}".format(base, n), n + 1
     sid = args.resume or str(uuid.uuid4())
-    claude = os.environ.get("FLEET_CLAUDE", "claude")
-    argv = [tmux(), "new-session", "-d", "-s", name, "-c", folder, "-e"]
-    argv += ["FLEET_ITEM=" + args.item, "-e", "FLEET_ROLE=" + args.role]
-    if args.project:
-        argv += ["-e", "FLEET_PROJECT=" + args.project]
-    if args.step:
-        argv += ["-e", "FLEET_STEP=" + args.step]
     if settings:
         settings = os.path.abspath(os.path.expanduser(settings))
-        argv += ["-e", "FLEET_WORKER_SETTINGS=" + settings]
-    argv += ["--", claude, "--resume" if args.resume else "--session-id", sid, "-n", name]
-    if settings:
-        argv += ["--settings", settings]
-    # "--" so a task text that starts with "-" is the prompt, not a claude flag.
-    argv += ["--", text]
-    subprocess.run(argv, check=True, stdin=subprocess.DEVNULL)
+    env = shade_env(args.item, args.project, args.step, settings, args.role)
+    start_shade(name, folder, sid, env, settings, text, args.resume)
     item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
     item.update(state="dispatched", folder=folder, at=fl.now())
     item.setdefault("text", text)
@@ -562,6 +676,160 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     print(sid)
     return 0
+
+
+def is_uuid(text: Any) -> bool:
+    try:
+        return isinstance(text, str) and str(uuid.UUID(text)) == text
+    except ValueError:
+        return False
+
+
+def under(path: str, base: str) -> bool:
+    return path.startswith(base.rstrip("/") + "/")
+
+
+def within(path: str, base: str) -> bool:
+    return path == base or under(path, base)
+
+
+def work_folder(raw: Any) -> str:
+    """The real path of a row's folder; it must be under FLEET_WORK_DIR, never a synced tree."""
+    # Claude runs <cwd>/.claude/settings.json hooks and .mcp.json: a cwd that another host can
+    # write would let that host choose code that runs here.
+    home = str(Path.home())
+    text = str(raw or "")
+    if text == "~" or text.startswith("~/"):
+        text = home + text[1:]
+    if not os.path.isabs(text):
+        raise ValueError("folder {!r} is not absolute".format(raw))
+    work = os.path.realpath(os.path.expanduser(os.environ.get("FLEET_WORK_DIR") or "~/fleet-work"))
+    real = os.path.realpath(text)
+    inside = under(real, work) and under(real, os.path.realpath(home))
+    if not inside or within(real, os.path.realpath(str(fl.fleet_dir()))):
+        raise ValueError("folder {} is not under {}".format(raw, work))
+    return real
+
+
+def check_start(row: fl.Row) -> None:
+    for key, check in (("name", tmux_name), ("project", project_id), ("step", step_id)):
+        if key == "name" or row.get(key):
+            try:
+                check(str(row.get(key) or ""))
+            except ValueError:
+                raise ValueError("bad {} {!r}".format(key, row.get(key))) from None
+    if row.get("step") and not row.get("project"):
+        raise ValueError("step without project")
+    if not isinstance(row.get("item"), str) or len(row["item"]) > ITEM_MAX:
+        raise ValueError("item is not a string of at most {} chars".format(ITEM_MAX))
+
+
+def start_ready(row: fl.Row, folder: Path) -> Optional[bytes]:
+    """The prompt once its file and the dispatcher's busy step have synced here; else None."""
+    try:
+        data = (folder / "{}.txt".format(row["id"])).read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(data).hexdigest() != row.get("sha"):
+        return None
+    if row.get("project"):
+        path = fl.fleet_dir() / "projects" / (row["from"] + ".jsonl")
+        proj = fl.fold(fl.read(path)).get(row["project"])
+        steps = (proj or {}).get("steps") or []
+        busy = [s for s in steps if s.get("id") == row["step"] and s.get("session") == row["id"]]
+        if proj is None or (row.get("step") and not busy):
+            return None
+    return data
+
+
+def runner_row(row: fl.Row, state: str, need: str, link: str = "", folder: str = "") -> None:
+    out: fl.Row = {"v": 1, "id": row["id"], "host": fl.host(), "agent": "claude"}
+    out.update(folder=folder or str(row.get("folder") or ""), state=state, need=need, link=link)
+    out.update(item=str(row.get("item") or ""), project=str(row.get("project") or ""))
+    out.update(step=str(row.get("step") or ""), role="worker", pid=0, at=fl.now())
+    fl.append(fl.outbox_path(), out)
+
+
+def run_row(row: fl.Row, stem: str, settings: str, taken: Dict[str, str], used: Set[str]) -> None:
+    """Act on one row addressed to this host: start, send, refuse, or leave it for a later run."""
+    state = fl.state_dir() / "dispatch-taken.jsonl"
+    at = stamp(row.get("at"))
+    try:
+        # A reused id would put a gone or busy row over a session of this host.
+        if row["id"] in used:
+            raise ValueError("id is in use here")
+        if row.get("from") != stem:
+            raise ValueError("from {!r} is not the file {}".format(row.get("from"), stem))
+        if not is_uuid(row["id"]):
+            raise ValueError("id is not a uuid")
+        if at is None or (datetime.utcnow() - at).total_seconds() > DISPATCH_TTL_S:
+            raise ValueError("expired or no time")
+        if row.get("kind") == "start":
+            check_start(row)
+            folder = work_folder(row.get("folder"))
+            data = start_ready(row, fl.fleet_dir() / "dispatch" / stem)
+            if data is None:
+                return
+            text = data.decode("utf-8")
+            if len(data) > TEXT_MAX:
+                raise ValueError("prompt is over {} bytes".format(TEXT_MAX))
+            name = str(row["name"])
+            if has_session(name):
+                raise ValueError("tmux session {} exists".format(name))
+        elif row.get("kind") == "send":
+            text, session = str(row.get("text") or ""), row.get("session")
+            name = taken.get(str(session), "") if is_uuid(session) else ""
+            if len(text.encode()) > TEXT_MAX or not text or not name or not has_session(name):
+                raise ValueError("no session of a dispatch here, or bad text")
+        else:
+            raise ValueError("unknown kind {!r}".format(row.get("kind")))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        taken[row["id"]] = ""
+        fl.append(state, {"id": row["id"], "name": "", "at": fl.now()})
+        if row.get("kind") == "send":
+            # A gone row on the send's own id would be a phantom worker in the lead's table.
+            print("fleet: send {} refused: {}".format(row["id"], exc), file=sys.stderr)
+        elif row["id"] not in used:
+            runner_row(row, "gone", "dispatch refused: {}".format(exc))
+        return
+    # Taken before tmux runs, so a row starts at most once even when tmux hangs or fails.
+    taken[row["id"]] = name if row["kind"] == "start" else ""
+    fl.append(state, {"id": row["id"], "name": taken[row["id"]], "at": fl.now()})
+    try:
+        if row["kind"] == "send":
+            for keys in (["-l", text], ["Enter"]):
+                argv = [tmux(), "send-keys", "-t", "=" + name] + keys
+                subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, timeout=TMUX_TIMEOUT)
+            return
+        results = fl.fleet_dir() / "results" / row["id"]
+        results.mkdir(parents=True, exist_ok=True)
+        os.makedirs(folder, exist_ok=True)
+        env = shade_env(row["item"], row.get("project"), row.get("step"), settings, "worker")
+        env["FLEET_RESULTS"] = str(results)
+        start_shade(name, folder, row["id"], env, settings, text)
+    except (OSError, subprocess.SubprocessError) as exc:
+        runner_row(row, "gone", "dispatch refused: tmux: {}".format(exc))
+        return
+    runner_row(row, "busy", "dispatched from {}".format(stem), "tmux:" + name, folder)
+
+
+def cmd_run_dispatches(args: argparse.Namespace) -> int:
+    settings = os.path.realpath(args.settings)
+    if not os.path.isfile(settings) or within(settings, os.path.realpath(str(fl.fleet_dir()))):
+        print("fleet: --settings {} is missing or in FLEET_DIR".format(settings), file=sys.stderr)
+        return 1
+    me = fl.host()
+    beat = {"v": 1, "id": me, "os": sys.platform, "at": fl.now()}
+    fl.write_file(fl.fleet_dir() / "hosts" / (me + ".json"), json.dumps(beat).encode() + b"\n")
+    state = fl.state_dir() / "dispatch-taken.jsonl"
+    with fl.Locked(fl.state_dir() / "runner"):
+        taken = {str(r["id"]): str(r.get("name") or "") for r in fl.read(state)}
+        used = set(fl.fold(fl.read(fl.outbox_path())))
+        for path in sorted((fl.fleet_dir() / "dispatch").glob("*.jsonl")):
+            for row in fl.read(path):
+                if row.get("to") == me and row["id"] not in taken:
+                    run_row(row, path.stem, settings, taken, used)
+    return cmd_reap(args)
 
 
 def link_target(link: str) -> str:
@@ -581,9 +849,23 @@ def pane_env(target: str) -> Optional[Dict[str, str]]:
     return proc_env(int(pid)) if out.returncode == 0 and pid.isdigit() else {}
 
 
+def send_remote(row: fl.Row, text: str, role: str) -> int:
+    if role == "plead" and row.get("project") != agent_env().get("FLEET_PROJECT"):
+        sys.exit("fleet: a familiar sends only to workers in its own project")
+    send: fl.Row = {"v": 1, "id": str(uuid.uuid4()), "kind": "send", "to": row["host"]}
+    send.update({"from": fl.host(), "session": row["id"], "text": text, "at": fl.now()})
+    if len(fl.encode(send)) >= fl.MAX_LINE:
+        sys.exit("fleet: text is too long to send to another host")
+    fl.append(fl.dispatch_path(), send)
+    return 0
+
+
 def cmd_send(args: argparse.Namespace) -> int:
     role = role_may("send", ("lead", "plead"))
     row = fl.fold_dir("outbox").get(args.row)
+    if row and row.get("host") and row["host"] != fl.host():
+        # Its tmux link names a pane on that host: a local session of the same name is another.
+        return send_remote(row, args.text, role)
     target = link_target(str((row or {}).get("link", "")))
     if not target:
         print("fleet: row {} has no tmux link".format(args.row), file=sys.stderr)
@@ -994,7 +1276,7 @@ def waiter(text: str) -> str:
 
 
 def tmux_name(text: str) -> str:
-    if not re.match(r"^[^.:\s]+$", text):
+    if not re.match(r"^[^-.:\s][^.:\s]*$", text):
         raise ValueError(text)
     return text
 
@@ -1103,7 +1385,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--role", default="worker", choices=["worker", "plead"])
     p.add_argument("--settings", metavar="PATH")
     p.add_argument("--name", type=tmux_name)
+    p.add_argument("--host", help="a host id, or mac; its runner starts the worker")
     p.set_defaults(fn=cmd_dispatch)
+
+    p = sub.add_parser("run-dispatches", help="start the workers other hosts dispatched here")
+    p.add_argument("--settings", required=True, metavar="PATH", help="this host's worker settings")
+    p.set_defaults(fn=cmd_run_dispatches)
 
     project_parser(sub)
     p = sub.add_parser("projects", help="folded projects of all hosts")

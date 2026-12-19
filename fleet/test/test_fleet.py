@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -12,7 +14,9 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -27,10 +31,12 @@ FLEET = str(HERE / "fleet")
 PROOF = ["--evidence", "a.py:1", "--checked", "read a.py:1, it drops X"]
 
 STUB_TMUX = """#!{python}
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\\n")
 cmd = sys.argv[1]
+if cmd == os.environ.get("STUB_HANG"):
+    time.sleep(30)
 if cmd == "show":
     print(os.environ.get("STUB_CC", ""))
 elif cmd == "display":
@@ -270,9 +276,91 @@ class PluginTest(FleetCase):
         done = subprocess.run(argv, env=env, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         runtime = home / ".local/share/fleet-of-sync"
-        want = "+ cp {0}/of-sync {0}/fleetlib.py {1}/".format(HERE, runtime)
+        want = "+ cp {0}/of-sync {0}/fleetlib.py {0}/fleet {1}/".format(HERE, runtime)
         self.assertIn(want, done.stdout.splitlines())
         self.assertIn("+ launchctl load -w", done.stdout)
+
+    def mac_install(self, tmux: str = "tmux 3.4", **env: str) -> Tuple[str, Path]:
+        shims = self.root / "shims"
+        shims.mkdir(exist_ok=True)
+        log = self.root / "launchctl.log"
+        for name, body in (
+            ("uname", "echo Darwin"),
+            ("tmux", "echo '{}'".format(tmux)),
+            ("claude", 'echo \'  --permission-mode <mode>  (choices: "acceptEdits", "auto")\''),
+            ("launchctl", 'echo "$@" >> "{}"'.format(log)),
+            ("devbox", "echo fleet"),
+        ):
+            (shims / name).write_text("#!/bin/sh\n{}\n".format(body))
+            (shims / name).chmod(0o755)
+        home = self.root / "home"
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.settings.write_text(json.dumps({"env": {fl.PLUGIN_DIRS: "/p1:" + self.plugin}}))
+        full = dict(os.environ, HOME=str(home), CODEX_HOME=str(self.root / "none"), LANG="C.UTF-8")
+        full.update(PATH="{}:{}".format(shims, os.environ["PATH"]), FLEET_HOST="mac-1")
+        full.update(env)
+        done = subprocess.run([str(HERE / "install.sh")], env=full, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout, shims
+
+    def test_install_on_mac_adds_the_runner_job(self) -> None:
+        worker = self.root / "lead" / "worker-settings.json"
+        worker.parent.mkdir()
+        worker.write_text("{}")
+        out, shims = self.mac_install(FLEET_WORKER_SETTINGS=str(worker))
+        home = self.root / "home"
+        runtime = home / ".local/share/fleet-of-sync"
+        for name in ("fleet", "fleetlib.py", "of-sync", "claude-plugin/hooks/hooks.json"):
+            self.assertTrue((runtime / name).is_file(), name)
+        dirs = json.loads(self.settings.read_text())["env"][fl.PLUGIN_DIRS]
+        self.assertEqual(dirs, "/p1:{}/claude-plugin".format(runtime))
+        agents = home / "Library/LaunchAgents"
+        job = plistlib.loads((agents / "io.github.dotfiles.fleet.runner.plist").read_bytes())
+        argv = ["/usr/bin/python3", str(runtime / "fleet"), "run-dispatches"]
+        self.assertEqual(job["ProgramArguments"], argv + ["--settings", str(worker)])
+        self.assertEqual(
+            job["EnvironmentVariables"],
+            {
+                "PATH": "{}:{}".format(shims, os.environ["PATH"]),
+                "LANG": "C.UTF-8",
+                "FLEET_TMUX": str(shims / "tmux"),
+                "FLEET_CLAUDE": str(shims / "claude"),
+                "FLEET_DIR": self.env["FLEET_DIR"],
+                "FLEET_HOST": "mac-1",
+                "FLEET_WORK_DIR": str(home / "fleet-work"),
+            },
+        )
+        keys = ("StartInterval", "RunAtLoad", "AbandonProcessGroup")
+        self.assertEqual([job[k] for k in keys], [60, True, True])
+        loads = (self.root / "launchctl.log").read_text().splitlines()
+        self.assertIn("load -w {}/io.github.dotfiles.fleet.runner.plist".format(agents), loads)
+        self.assertNotIn("runner: not installed", out)
+
+        again, _ = self.mac_install(FLEET_WORKER_SETTINGS=str(worker))
+        self.assertIn("io.github.dotfiles.fleet.runner.plist up to date", again)
+
+    def test_install_on_mac_skips_the_runner_it_cannot_run(self) -> None:
+        worker = self.root / "w.json"
+        worker.write_text("{}")
+        for tmux, env, why in (
+            ("tmux 3.4", {}, "FLEET_WORKER_SETTINGS is not set"),
+            ("tmux 2.9", {"FLEET_WORKER_SETTINGS": str(worker)}, "tmux 2.9 is older than 3.0"),
+        ):
+            with self.subTest(why=why):
+                out, _ = self.mac_install(tmux, **env)
+                self.assertIn("runner: not installed ({})".format(why), out)
+                plist = (
+                    self.root / "home/Library/LaunchAgents/io.github.dotfiles.fleet.runner.plist"
+                )
+                self.assertFalse(plist.exists())
+
+    def test_drop_swaps_the_plugin_dir(self) -> None:
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text(json.dumps({"env": {fl.PLUGIN_DIRS: "/old:/p1"}}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fl.register_plugin(self.settings, "/new", drop="/old"), 0)
+            self.assertEqual(fl.register_plugin(self.settings, "/new", drop="/old"), 0)
+        self.assertEqual(json.loads(self.settings.read_text())["env"][fl.PLUGIN_DIRS], "/p1:/new")
 
 
 class HookTest(FleetCase):
@@ -479,17 +567,9 @@ class CommandTest(FleetCase):
             start,
             [
                 ["new-session", "-d", "-s", "cc-proj-2", "-c", str(folder), "-e", "FLEET_ITEM=of:9"]
-                + [
-                    "-e",
-                    "FLEET_ROLE=worker",
-                    "--",
-                    self.env["FLEET_CLAUDE"],
-                    "--session-id",
-                    sid,
-                    "-n",
-                    "cc-proj-2",
-                ]
-                + ["--", "do x"]
+                + ["-e", "FLEET_ROLE=worker", "-e", "FLEET_DIR=" + self.env["FLEET_DIR"]]
+                + ["-e", "FLEET_HOST=hosta", "--", self.env["FLEET_CLAUDE"], "--session-id", sid]
+                + ["-n", "cc-proj-2", "--permission-mode", "auto", "--", "do x"]
             ],
         )
         item = json.loads(self.fleet("inbox", "--json").stdout)[0]
@@ -501,7 +581,8 @@ class CommandTest(FleetCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         argv = json.loads((self.root / "claude.json").read_text())
         name = "cc-" + self.root.name.replace(".", "_")
-        self.assertEqual(argv, ["--session-id", done.stdout.strip(), "-n", name, "--", "--version"])
+        want = ["--session-id", done.stdout.strip(), "-n", name, "--permission-mode", "auto"]
+        self.assertEqual(argv, want + ["--", "--version"])
 
     def test_inbox_folds_lead_state_over_mac_keeping_text(self) -> None:
         mac = fl.fleet_dir() / "inbox" / "mac.jsonl"
@@ -722,10 +803,13 @@ class ProjectTest(FleetCase):
             env,
             ["-e", "FLEET_ITEM=i", "-e", "FLEET_ROLE=worker"]
             + ["-e", "FLEET_PROJECT=proj:a", "-e", "FLEET_STEP=s1"]
-            + ["-e", "FLEET_WORKER_SETTINGS=" + settings],
+            + ["-e", "FLEET_WORKER_SETTINGS=" + settings]
+            + ["-e", "FLEET_DIR=" + self.env["FLEET_DIR"], "-e", "FLEET_HOST=hosta"],
         )
         claude = json.loads((self.root / "claude.json").read_text())
-        self.assertEqual(claude[4:], ["--settings", settings, "--", "go"])
+        self.assertEqual(
+            claude[4:], ["--settings", settings, "--permission-mode", "auto", "--", "go"]
+        )
         step = self.project()["steps"][0]
         self.assertEqual((step["state"], step["session"]), ("busy", done.stdout.strip()))
         self.assertEqual(step["name"], start[start.index("-s") + 1])
@@ -831,7 +915,7 @@ class ProjectTest(FleetCase):
         self.assertEqual(
             claude,
             ["--resume", "sid-old", "-n", "pl-a", "--settings", str(self.root / "s/lead.json")]
-            + ["--", "/loop 10m\nread the mandate\n"],
+            + ["--permission-mode", "auto", "--", "/loop 10m\nread the mandate\n"],
         )
         step = self.project()["steps"][0]
         self.assertEqual((step["session"], step["folder"]), ("sid-old", str(folder)))
@@ -1412,6 +1496,373 @@ class ProjectTest(FleetCase):
         self.assertEqual(cli.icon_html("fam-owl"), whole)
         self.assertEqual(cli.icon_html("../icons/owl"), "")
         self.assertEqual(cli.icon_html(""), "")
+
+
+class HostTest(FleetCase):
+    """Dispatch to another host's runner. Host ids are made up: hosta dispatches, mac-1 runs."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.home = self.root / "home"
+        self.work = self.home / "fleet-work"
+        self.work.mkdir(parents=True)
+        self.settings = self.root / "lead" / "worker-settings.json"
+        self.settings.parent.mkdir()
+        self.settings.write_text("{}")
+        os.environ.update(
+            HOME=str(self.home),
+            FLEET_WORK_DIR=str(self.work),
+            FLEET_STATE_DIR=str(self.root / "st"),
+        )
+        self.box = fl.fleet_dir() / "dispatch"
+
+    def ok(self, *args: str, env: Optional[Dict[str, str]] = None) -> str:
+        done = self.fleet(*args, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def beat(self, host: str, system: str = "darwin", age_min: float = 0) -> None:
+        at = datetime.now(timezone.utc) - timedelta(minutes=age_min)
+        beat = {"v": 1, "id": host, "os": system, "at": at.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        fl.write_file(fl.fleet_dir() / "hosts" / (host + ".json"), json.dumps(beat).encode())
+
+    def dispatch(self, *extra: str, env: Optional[Dict[str, str]] = None) -> Any:
+        argv = ["dispatch", "--item", "i", "--folder", str(self.work / "x"), "--text", "do x"]
+        return self.fleet(*argv, *extra, env=env)
+
+    def put(self, text: str = "do x", txt: bool = True, stem: str = "hosta", **over: Any) -> fl.Row:
+        row: fl.Row = {"v": 1, "id": str(uuid.uuid4()), "kind": "start", "to": "mac-1"}
+        row.update({"from": stem, "item": "i", "folder": "~/fleet-work/x", "name": "w1"})
+        row.update(project="", step="", sha=hashlib.sha256(text.encode()).hexdigest(), at=fl.now())
+        row.update(over)
+        if txt:
+            fl.write_file(self.box / stem / "{}.txt".format(row["id"]), text.encode())
+        fl.append(self.box / (stem + ".jsonl"), row)
+        return row
+
+    def runner(self, host: str = "mac-1", **env: str) -> Any:
+        argv = ["run-dispatches", "--settings", str(self.settings)]
+        return self.fleet(*argv, env=dict(env, FLEET_HOST=host))
+
+    def starts(self) -> List[List[str]]:
+        return [c for c in self.tmux_calls() if c[0] == "new-session"]
+
+    def taken(self) -> List[str]:
+        return [r["id"] for r in fl.read(self.root / "st" / "dispatch-taken.jsonl")]
+
+    def mac_rows(self) -> Dict[str, fl.Row]:
+        return fl.fold(fl.read(fl.fleet_dir() / "outbox" / "mac-1.jsonl"))
+
+    def test_dispatch_to_another_host_writes_text_step_and_row_only(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        self.beat("mac-1")
+        out = self.ok(*self.dispatch_args("--host", "mac-1", "--name", "w1"))
+        sid = out.strip()
+        self.assertEqual(self.tmux_calls(), [])
+        rows = list(fl.read(self.box / "hosta.jsonl"))
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(
+            {k: row[k] for k in ("id", "kind", "to", "from", "item", "folder", "name", "step")},
+            {"id": sid, "kind": "start", "to": "mac-1", "from": "hosta", "item": "i"}
+            | {"folder": "~/fleet-work/x", "name": "w1", "step": "s1"},
+        )
+        text = (self.box / "hosta" / (sid + ".txt")).read_bytes()
+        self.assertEqual((text, row["sha"]), (b"do x", hashlib.sha256(b"do x").hexdigest()))
+        step = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
+        self.assertEqual(
+            [step[k] for k in ("state", "session", "name", "host")], ["busy", sid, "w1", "mac-1"]
+        )
+        item = json.loads(self.fleet("inbox", "--json").stdout)[0]
+        self.assertEqual((item["id"], item["state"]), ("i", "dispatched"))
+        self.assertFalse((self.work / "x").exists())
+
+    def dispatch_args(self, *extra: str) -> List[str]:
+        argv = ["dispatch", "--item", "i", "--folder", str(self.work / "x"), "--text", "do x"]
+        return argv + ["--project", "proj:a", "--step", "s1"] + list(extra)
+
+    def test_dispatch_writes_the_row_last(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        self.beat("mac-1")
+        cli = load_script("fleet_cli", "fleet")
+        order: List[str] = []
+        real_write, real_append, real_update = fl.write_file, fl.append, fl.update
+
+        def write(path: Path, data: bytes) -> None:
+            order.append(path.suffix)
+            real_write(path, data)
+
+        def append(path: Path, row: fl.Row) -> None:
+            order.append(path.parent.name)
+            real_append(path, row)
+
+        def update(path: Path, key: str, change: Any) -> fl.Row:
+            order.append(path.parent.name)
+            return real_update(path, key, change)
+
+        argv = self.dispatch_args("--host", "mac-1", "--name", "w1")
+        with mock.patch.object(fl, "write_file", write), mock.patch.object(
+            fl, "append", append
+        ), mock.patch.object(fl, "update", update), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(argv), 0)
+        self.assertEqual(order, [".txt", "inbox", "projects", "dispatch"])
+
+    def test_folder_under_home_is_stored_from_home(self) -> None:
+        real = self.root / "realhome"
+        (real / "fleet-work").mkdir(parents=True)
+        link = self.root / "linkhome"
+        link.symlink_to(real)
+        self.beat("mac-1")
+        for home, folder, want in (
+            (link, real / "fleet-work" / "a", "~/fleet-work/a"),
+            (real, real / "fleet-work" / "b", "~/fleet-work/b"),
+            (real, self.root / "elsewhere", str(self.root / "elsewhere")),
+        ):
+            with self.subTest(folder=folder):
+                argv = ["dispatch", "--item", "i", "--folder", str(folder), "--text", "x"]
+                self.ok(*argv, "--host", "mac-1", "--name", "w", env={"HOME": str(home)})
+                self.assertEqual(list(fl.read(self.box / "hosta.jsonl"))[-1]["folder"], want)
+
+    def test_dispatch_here_starts_locally_in_auto_mode(self) -> None:
+        for extra in ([], ["--host", "hosta"]):
+            with self.subTest(extra=extra):
+                done = self.dispatch("--settings", str(self.settings), *extra)
+                self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(self.box.exists())
+        starts = self.starts()
+        self.assertEqual(len(starts), 2)
+        for argv in starts:
+            claude = argv[argv.index("--") + 1 :]
+            self.assertIn(
+                ["--settings", str(self.settings), "--permission-mode", "auto"],
+                [claude[n : n + 4] for n in range(len(claude))],
+            )
+            self.assertFalse(re.search(r"dangerous|bypass|skip-permissions", " ".join(argv)))
+
+    def test_host_alias_and_runner_heartbeat(self) -> None:
+        self.beat("mac-1")
+        self.beat("host-b", "linux")
+        self.ok(*self.dispatch_args()[:7], "--host", "mac", "--name", "w")
+        self.assertEqual(list(fl.read(self.box / "hosta.jsonl"))[-1]["to"], "mac-1")
+        self.beat("mac-2")
+        cases = [("mac", "matches 2 runners; give an id: host-b, mac-1, mac-2"), ("nope", "ever")]
+        for host, err in cases:
+            with self.subTest(host=host):
+                done = self.dispatch("--host", host, "--name", "w")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(err, done.stderr)
+        self.beat("mac-2", age_min=20)
+        self.ok(*self.dispatch_args()[:7], "--host", "mac", "--name", "w")
+        done = self.dispatch("--host", "mac-2", "--name", "w")
+        self.assertIn("no runner on mac-2 for 20 min", done.stderr)
+        self.beat("mac-1", age_min=30)
+        done = self.dispatch("--host", "mac", "--name", "w")
+        self.assertIn("matches 2 runners", done.stderr)
+        (fl.fleet_dir() / "hosts" / "mac-2.json").unlink()
+        done = self.dispatch("--host", "mac", "--name", "w")
+        self.assertIn("no runner on mac-1 for 30 min", done.stderr)
+        shutil.rmtree(str(fl.fleet_dir() / "hosts"))
+        self.assertIn("matches 0 runners", self.dispatch("--host", "mac", "--name", "w").stderr)
+        self.assertEqual(len(list(fl.read(self.box / "hosta.jsonl"))), 2)
+
+    def test_remote_dispatch_refusals(self) -> None:
+        self.beat("mac-1")
+        for extra, env, err in (
+            (["--resume", str(uuid.uuid4()), "--name", "w"], None, "new workers only"),
+            (["--role", "plead", "--name", "w"], None, "new workers only"),
+            ([], None, "needs --name"),
+            (["--name", "w"], {"FLEET_ROLE": "worker"}, "not allowed"),
+        ):
+            with self.subTest(extra=extra):
+                done = self.dispatch("--host", "mac-1", *extra, env=env)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(err, done.stderr)
+        self.assertFalse(self.box.exists())
+
+    def test_runner_starts_a_dispatched_row_once(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        self.beat("mac-1")
+        sid = self.ok(*self.dispatch_args("--host", "mac-1", "--name", "w1")).strip()
+        self.assertEqual(self.runner().returncode, 0)
+        results = fl.fleet_dir() / "results" / sid
+        folder = os.path.realpath(str(self.work / "x"))
+        env = ["FLEET_ITEM=i", "FLEET_ROLE=worker", "FLEET_PROJECT=proj:a", "FLEET_STEP=s1"]
+        env += ["FLEET_WORKER_SETTINGS=" + str(self.settings), "FLEET_DIR=" + str(fl.fleet_dir())]
+        env += ["FLEET_HOST=mac-1", "FLEET_RESULTS=" + str(results)]
+        want = ["new-session", "-d", "-s", "w1", "-c", folder]
+        want += [x for kv in env for x in ("-e", kv)]
+        want += ["--", self.env["FLEET_CLAUDE"], "--session-id", sid, "-n", "w1"]
+        want += ["--settings", str(self.settings), "--permission-mode", "auto", "--", "do x"]
+        self.assertEqual(self.starts(), [want])
+        self.assertTrue(results.is_dir() and os.path.isdir(folder))
+        row = self.mac_rows()[sid]
+        self.assertEqual(
+            [row[k] for k in ("state", "host", "link", "need", "role", "step")],
+            ["busy", "mac-1", "tmux:w1", "dispatched from hosta", "worker", "s1"],
+        )
+        self.assertEqual(self.taken(), [sid])
+        self.assertEqual(self.runner().returncode, 0)
+        self.assertEqual(len(self.starts()), 1)
+        self.assertEqual(self.taken(), [sid])
+
+    def test_rows_to_another_host_are_left_alone(self) -> None:
+        row = self.put(to="host-z")
+        self.assertEqual(self.runner().returncode, 0)
+        self.assertEqual((self.starts(), self.taken(), self.mac_rows()), ([], [], {}))
+        self.assertEqual(self.runner("host-z").returncode, 0)
+        self.assertEqual(self.taken(), [row["id"]])
+
+    def test_bad_rows_are_refused_once_and_never_started(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.work / "out").symlink_to(outside)
+        (self.work / "synced").symlink_to(fl.fleet_dir())
+        old = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cases: List[Dict[str, Any]] = [
+            {"folder": "/etc"},
+            {"folder": "~/../x"},
+            {"folder": "~"},
+            {"folder": "~/fleet-work"},
+            {"folder": "~/other"},
+            {"folder": "~/fleet-work/out/x"},
+            {"folder": "~/fleet-work/synced/x"},
+            {"folder": str(fl.fleet_dir() / "x")},
+            {"folder": "fleet-work/x"},
+            {"name": "a.b"},
+            {"name": "--dangerously-skip-permissions"},
+            {"name": "live"},
+            {"id": "not-a-uuid"},
+            {"text": "x" * 10001},
+            {"kind": "exec"},
+            {"at": old},
+            {"at": "soon"},
+            {"from": "host-b"},
+            {"item": "i" * 201},
+            {"project": "nope"},
+        ]
+        live = str(uuid.uuid4())
+        fl.append(fl.fleet_dir() / "outbox" / "mac-1.jsonl", {"id": live, "state": "busy"})
+        reused = self.put(id=live)
+        rows = [self.put(**case) for case in cases]
+        self.assertEqual(self.runner(STUB_HAVE="=live").returncode, 0)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(sorted(self.taken()), sorted(r["id"] for r in rows + [reused]))
+        mac = self.mac_rows()
+        self.assertEqual(mac[live]["state"], "busy")
+        for case, row in zip(cases, rows):
+            with self.subTest(case=case):
+                got = mac[row["id"]]
+                self.assertEqual(got["state"], "gone")
+                self.assertTrue(got["need"].startswith("dispatch refused: "), got["need"])
+        self.assertEqual(self.runner().returncode, 0)
+        outbox = fl.fleet_dir() / "outbox" / "mac-1.jsonl"
+        self.assertEqual(len(list(fl.read(outbox))), len(rows) + 1)
+
+    def test_row_keys_cannot_choose_settings_binary_flags_env_or_role(self) -> None:
+        evil = str(self.root / "evil")
+        self.put(settings=evil, claude=evil, args=["--dangerously-skip-permissions"])
+        self.put(name="w2", env={"FLEET_ROLE": "lead"}, role="lead", resume=str(uuid.uuid4()))
+        self.assertEqual(self.runner().returncode, 0)
+        starts = self.starts()
+        self.assertEqual(len(starts), 2)
+        for argv in starts:
+            self.assertNotIn(evil, " ".join(argv))
+            self.assertIn("FLEET_ROLE=worker", argv)
+            self.assertNotIn("--resume", argv)
+            claude = argv[argv.index("--") + 1 :]
+            self.assertEqual(claude[0], self.env["FLEET_CLAUDE"])
+            self.assertEqual(
+                claude[5:9], ["--settings", str(self.settings), "--permission-mode", "auto"]
+            )
+            self.assertFalse(re.search(r"dangerous|bypass|skip-permissions", " ".join(argv)))
+
+    def test_a_row_waits_for_its_text_file(self) -> None:
+        row = self.put(txt=False)
+        txt = self.box / "hosta" / "{}.txt".format(row["id"])
+        self.assertEqual(self.runner().returncode, 0)
+        fl.write_file(txt, b"other text")
+        self.assertEqual(self.runner().returncode, 0)
+        self.assertEqual((self.starts(), self.taken(), self.mac_rows()), ([], [], {}))
+        fl.write_file(txt, b"do x")
+        self.assertEqual(self.runner().returncode, 0)
+        self.assertEqual(self.runner().returncode, 0)
+        self.assertEqual((len(self.starts()), self.taken()), (1, [row["id"]]))
+
+    def test_a_row_waits_for_its_busy_step(self) -> None:
+        path = fl.fleet_dir() / "projects" / "hosta.jsonl"
+        step = {"id": "s1", "state": "todo", "session": ""}
+        fl.append(path, {"id": "proj:a", "steps": [step]})
+        row = self.put(project="proj:a", step="s1")
+        self.assertEqual(self.runner().returncode, 0)
+        fl.append(path, {"id": "proj:a", "steps": [dict(step, state="busy", session="other")]})
+        self.assertEqual(self.runner().returncode, 0)
+        self.assertEqual((self.starts(), self.taken()), ([], []))
+        fl.append(path, {"id": "proj:a", "steps": [dict(step, state="busy", session=row["id"])]})
+        self.assertEqual(self.runner().returncode, 0)
+        self.assertEqual(self.runner().returncode, 0)
+        self.assertEqual((len(self.starts()), self.taken()), (1, [row["id"]]))
+
+    def test_runner_settings_must_exist_outside_the_synced_folder(self) -> None:
+        self.put()
+        synced = fl.fleet_dir() / "worker.json"
+        synced.write_text("{}")
+        for path in (self.root / "missing.json", synced):
+            with self.subTest(path=path):
+                argv = ["run-dispatches", "--settings", str(path)]
+                done = self.fleet(*argv, env={"FLEET_HOST": "mac-1"})
+                self.assertEqual(done.returncode, 1)
+        self.assertEqual((self.starts(), self.taken()), ([], []))
+        self.assertFalse((fl.fleet_dir() / "hosts").exists())
+
+    def test_send_to_a_remote_row_goes_through_its_runner(self) -> None:
+        row = self.put()
+        self.assertEqual(self.runner().returncode, 0)
+        before = len(self.tmux_calls())
+        self.ok("send", "--row", row["id"], "--text", "/exit")
+        self.assertEqual(len(self.tmux_calls()), before)
+        send = list(fl.read(self.box / "hosta.jsonl"))[-1]
+        self.assertEqual(
+            [send[k] for k in ("kind", "to", "from", "session", "text")],
+            ["send", "mac-1", "hosta", row["id"], "/exit"],
+        )
+        fl.append(
+            fl.fleet_dir() / "outbox" / "mac-1.jsonl", {"id": str(uuid.uuid4()), "host": "mac-1"}
+        )
+        stray = list(fl.read(fl.fleet_dir() / "outbox" / "mac-1.jsonl"))[-1]["id"]
+        self.ok("send", "--row", stray, "--text", "hi")
+        run = self.runner(STUB_HAVE="=w1")
+        self.assertEqual(run.returncode, 0)
+        typed = [c for c in self.tmux_calls() if c[0] == "send-keys"]
+        self.assertEqual(
+            typed, [["send-keys", "-t", "=w1", "-l", "/exit"], ["send-keys", "-t", "=w1", "Enter"]]
+        )
+        refused = list(fl.read(self.box / "hosta.jsonl"))[-1]["id"]
+        self.assertIn(refused, self.taken())
+        self.assertNotIn(refused, self.mac_rows())
+        self.assertIn("send {} refused".format(refused), run.stderr)
+
+    def test_runner_heartbeat_and_tmux_timeout(self) -> None:
+        self.assertEqual(self.runner().returncode, 0)
+        beat = json.loads((fl.fleet_dir() / "hosts" / "mac-1.json").read_text())
+        self.assertEqual((beat["id"], beat["os"]), ("mac-1", sys.platform))
+        age = datetime.now(timezone.utc) - datetime.strptime(
+            beat["at"], "%Y-%m-%dT%H:%M:%SZ"
+        ).replace(tzinfo=timezone.utc)
+        self.assertLess(age.total_seconds(), 60)
+        row = self.put()
+        cli = load_script("fleet_cli", "fleet")
+        os.environ.update(FLEET_HOST="mac-1", STUB_HANG="new-session")
+        started = time.monotonic()
+        with mock.patch.object(cli, "TMUX_TIMEOUT", 0.5):
+            self.assertEqual(cli.main(["run-dispatches", "--settings", str(self.settings)]), 0)
+        self.assertLess(time.monotonic() - started, 10)
+        got = self.mac_rows()[row["id"]]
+        self.assertEqual(got["state"], "gone")
+        self.assertIn("timed out", got["need"])
+        self.assertEqual(self.taken(), [row["id"]])
 
 
 class FakeAdapter:

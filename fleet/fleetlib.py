@@ -55,6 +55,22 @@ def asks_path() -> Path:
     return fleet_dir() / "asks" / (host() + ".jsonl")
 
 
+def dispatch_path() -> Path:
+    return fleet_dir() / "dispatch" / (host() + ".jsonl")
+
+
+def state_dir() -> Path:
+    """Host-local state that is not synced, so another host cannot reset it."""
+    return Path(os.environ.get("FLEET_STATE_DIR") or Path.home() / ".local/state/fleet")
+
+
+def write_file(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(str(tmp), str(path))
+
+
 def encode(row: Row) -> bytes:
     row = dict(row)
     while True:
@@ -226,7 +242,9 @@ def alive(pid: int, start: str = "") -> bool:
     return not seen or seen == start
 
 
-def register_plugin(settings: Path, plugin: str, dry: bool = False) -> int:
+def register_plugin(
+    settings: Path, plugin: str, dry: bool = False, drop: Optional[str] = None
+) -> int:
     # Resolve first: a settings.json symlinked into a dotfiles repo must stay a symlink.
     target = Path(os.path.realpath(str(settings)))
     try:
@@ -249,10 +267,11 @@ def register_plugin(settings: Path, plugin: str, dry: bool = False) -> int:
         )
         return 1
     parts = [d for d in env.get(PLUGIN_DIRS, "").split(":") if d]
-    if plugin in parts:
+    if plugin in parts and drop not in parts:
         print("Claude Code: {} already in env.{}".format(plugin, PLUGIN_DIRS))
         return 0
-    data["env"] = dict(env, **{PLUGIN_DIRS: ":".join(parts + [plugin])})
+    kept = [d for d in parts if d not in (plugin, drop)]
+    data["env"] = dict(env, **{PLUGIN_DIRS: ":".join(kept + [plugin])})
     if dry:
         print("+ set env.{}={} in {}".format(PLUGIN_DIRS, data["env"][PLUGIN_DIRS], settings))
         return 0

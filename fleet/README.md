@@ -44,6 +44,7 @@ hostname. Folder: `FLEET_DIR`, default `~/fleet`.
 | `fleet rows`, `fleet inbox` | folded rows of all hosts, folded inbox (`--json`, `--state new`) |
 | `fleet inbox-add` | append to this host's inbox file |
 | `fleet dispatch --item --folder --text` | start `claude` in a new tmux session `cc-<folder>` |
+| `fleet dispatch --host`, `fleet run-dispatches` | start a worker on another host, by its runner |
 | `fleet send --row --text` | type text into the row's tmux pane, then Enter |
 | `fleet reap`, `fleet compact` | mark rows of dead pids `gone`; rewrite files over 500 lines |
 | `fleet ask --project --step --question --rec --evidence --checked` | put one question to you as an `ask` step |
@@ -72,7 +73,8 @@ fleet projects --status active
 `--tag` replaces the tags and `--item` adds an item. `project step` needs `--title` for a new step
 (at most 20). `dispatch --step` marks the step `busy` and records its tmux session name.
 
-`FLEET_WORKER_SETTINGS=<path>` adds `--settings <path>` to each worker. A project line stays
+`FLEET_WORKER_SETTINGS=<path>` adds `--settings <path>` to each worker. Every worker starts with
+`--permission-mode auto`. A project line stays
 under 4000 bytes: the CLI cuts the note (max 1500 chars) and step needs to fit. Folder and tag
 paths use `/` (`person/alice` is a nested tag). Rows without a project go to `Fleet/Agents`.
 A step or project you close in OmniFocus opens again only when the lead changes its state or
@@ -166,6 +168,65 @@ Icons: when `<dir>/<name>.svg` exists (`<dir>` is `FLEET_ICONS`, default `~/.con
 the page inlines it before that lead or crew name; a `fam-owl` name with no file of its own uses
 `owl.svg`. A file is skipped unless it parses as SVG with only shape elements and has no script,
 `href`, image, `url(`, `on*` attribute, comment or DOCTYPE.
+
+## Workers on another host
+
+`fleet dispatch --host <id|mac>` asks the runner of another host to start the worker there. It
+writes the prompt and then one row into the synced folder and prints the session id. It starts
+nothing on this host. Status comes back as that host's outbox rows, and files come back in
+`results/<session id>/`.
+
+```
+ this host                         ~/fleet (synced)                   other host
+ fleet dispatch --host mac ──────> dispatch/<me>/<sid>.txt  prompt ──> fleet run-dispatches
+                           ──────> dispatch/<me>.jsonl      row    ──>  (launchd or cron, 60 s)
+ fleet rows        <────────────── outbox/<host>.jsonl      rows   <──  tmux new-session ..
+ cp results/<sid>  <────────────── results/<sid>/           files  <──   claude --permission-mode
+ fleet dispatch    <────────────── hosts/<host>.json        beat   <──   auto, $FLEET_RESULTS
+```
+
+```sh
+fleet dispatch --host mac --item i --folder ~/fleet-work/notes --name mac-notes \
+  --text 'copy the notes into $FLEET_RESULTS' --project proj:docs --step s3
+fleet send --row <session id> --text /exit   # goes to that host's runner
+fleet run-dispatches --settings ~/worker-settings.json   # what the runner job runs
+```
+
+`--host mac` is the one host whose runner reports `darwin` (fresh runners first); a host id works
+too. Dispatch exits 1 when that host's runner has not written `hosts/<id>.json` in 10 minutes. It
+needs `--name` and refuses `--resume` and `--role plead`. A folder under `$HOME` is stored as
+`~/<path>` and the runner expands it with its own home. The order of writes is the prompt, then
+the busy step (`host` is set on it), then the row.
+
+The runner takes each row to its own host id once. It records the ids in
+`$FLEET_STATE_DIR/dispatch-taken.jsonl` (default `~/.local/state/fleet`, not synced). A row is
+data that any process on any host can write, so the runner chooses everything that runs. The
+row gives only the item, folder, tmux name, project, step and prompt. The runner gives the rest:
+its `--settings` (refused if missing or in `FLEET_DIR`), `FLEET_CLAUDE`, `FLEET_TMUX`,
+`FLEET_ROLE=worker`, `--permission-mode auto`, and an argv with no shell. Other row keys are
+ignored.
+
+It refuses a row (an outbox row `gone`, need `dispatch refused: <why>`) when the id is not a
+UUID, `from` is not the name of its file, the row is over 1 hour old, the folder is not below
+`FLEET_WORK_DIR` (default `~/fleet-work`) after symlinks or is in `FLEET_DIR`, the name, project
+or step is bad, the tmux session exists, or the prompt is over 10000 bytes. It waits (and tries
+again on the next run) while the prompt file is missing or its sha256 differs, or while the
+dispatcher's project file does not show that step busy with this session. Claude runs a folder's
+`.claude/settings.json` hooks, so a folder in a synced tree would let another host choose code.
+It refuses a `send` row with no live session of its own dispatches, or with bad text, on its
+stderr only: a gone row there would show a worker that never ran. Each tmux call has a 10 s
+timeout. The worker gets `FLEET_DIR`, `FLEET_HOST` and `FLEET_RESULTS`, so its hooks write where
+the runner reads.
+
+On macOS, `FLEET_WORKER_SETTINGS=<path> fleet/install.sh` also copies `fleet` and
+`claude-plugin/` to `~/.local/share/fleet-of-sync` (launchd jobs and their children may not read
+`~/Documents`), points `env.CLAUDE_CODE_PLUGIN_DIRS` at that copy, and adds the launchd job
+`io.github.dotfiles.fleet.runner` (60 s, `RunAtLoad`, `AbandonProcessGroup`, log
+`~/Library/Logs/fleet-runner.log`). The job records `PATH`, `LANG`, `FLEET_TMUX`, `FLEET_CLAUDE`,
+`FLEET_DIR`, `FLEET_HOST` and `FLEET_WORK_DIR` from the install shell. It says `runner: not
+installed (<why>)` and adds no job when `FLEET_WORKER_SETTINGS` is not a file, tmux is missing or
+older than 3.0, or `claude --help` has no `auto` mode. On other hosts, run `fleet run-dispatches`
+from cron.
 
 ## Files
 
