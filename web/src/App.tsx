@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { explain, getInsights, getSessions, reviveSession, type ApiResult } from './api'
+import { explain, getInsights, getMarks, getSessions, postMarks, reviveSession, type ApiResult } from './api'
 import type { AgentInsight, SessionsResponse } from './shared/types'
-import { changeMark, laneOf, loadSeen, markSeen, type Lane } from './insights'
+import { capMarks, mergeMarks, readMarks, recordText, type ArchiveMark } from './shared/marks'
+import { adoptSeen, artifactName, changeMark, laneOf, loadSeen, markSeen, outcomeOf, seenMarks, type Lane } from './insights'
 import { usePoll } from './poll'
-import { initToken } from './token'
+import { initToken, onFreshToken } from './token'
 import { ConnectionStatus, INSIGHTS_STALE_MS, type Cause, type Failure } from './components/ConnectionStatus'
 import { Gradient } from './components/Icon'
 import { Overview } from './components/Overview'
@@ -27,6 +28,22 @@ function storedWidth(): number {
     return n >= SIDEBAR.min ? Math.min(n, SIDEBAR.max) : SIDEBAR.initial
   } catch {
     return SIDEBAR.initial
+  }
+}
+
+function storedArchive(): Record<string, ArchiveMark> {
+  try {
+    return readMarks({ archive: JSON.parse(localStorage.getItem(ARCHIVE_KEY) ?? '{}') as unknown })?.archive ?? {}
+  } catch {
+    return {}
+  }
+}
+
+function storeArchive(archive: Record<string, ArchiveMark>): void {
+  try {
+    localStorage.setItem(ARCHIVE_KEY, JSON.stringify(archive))
+  } catch {
+    void 0
   }
 }
 
@@ -105,17 +122,33 @@ export function App() {
   const [insights, setInsights] = useState<Map<string, AgentInsight>>(() => new Map())
   const [seenVersion, setSeenVersion] = useState(0)
   const [sidebarWidth, setSidebarWidth] = useState(storedWidth)
-  const [archive, setArchive] = useState<Record<string, number>>(() => {
-    try {
-      return JSON.parse(localStorage.getItem(ARCHIVE_KEY) ?? '{}') as Record<string, number>
-    } catch {
-      return {}
-    }
-  })
+  const [archive, setArchive] = useState(storedArchive)
   const [dock, setDock] = useState<FileRef | null>(null)
   const insightsAt = useRef(0)
   const failing = useRef(false)
 
+  const unsynced = useRef(true)
+  const syncing = useRef(false)
+  const syncMarks = useCallback(async () => {
+    if (syncing.current) return
+    syncing.current = true
+    const posting = unsynced.current
+    unsynced.current = false
+    const local = () => capMarks({ archive: storedArchive(), seen: seenMarks(Date.now()) })
+    const result = posting ? await postMarks(local()) : await getMarks()
+    syncing.current = false
+    const server = result.kind === 'ok' ? readMarks(result.data) : null
+    if (!server) {
+      unsynced.current ||= posting
+      return
+    }
+    const merged = mergeMarks(server, local())
+    if (JSON.stringify(merged) !== JSON.stringify(server)) unsynced.current = true
+    storeArchive(merged.archive)
+    setArchive(merged.archive)
+    if (merged.seen) adoptSeen(merged.seen)
+    setSeenVersion((n) => n + 1)
+  }, [])
   const lastKnown = useRef(new Map<string, { path: string; agent: 'cc' | 'codex' | 'shell' }>())
   const latest = useRef<{ sessions: SessionsResponse['sessions']; insights: Map<string, AgentInsight> }>({
     sessions: [],
@@ -132,7 +165,9 @@ export function App() {
       Date.now(),
     )
     setSeenVersion((n) => n + 1)
-  }, [])
+    unsynced.current = true
+    void syncMarks()
+  }, [syncMarks])
   const seenAt = useMemo(() => loadSeen(Date.now()).seenAt, [seenVersion])
   const leaving = useRef<string | null>(null)
   useEffect(() => {
@@ -165,6 +200,7 @@ export function App() {
   const refresh = useCallback(async () => {
     const result = await getSessions()
     const at = Date.now()
+    void syncMarks()
     if (result.kind === 'ok') {
       setData(result.data)
       setSessionsHealth({ okAt: at, failure: null })
@@ -178,7 +214,7 @@ export function App() {
     failing.current = true
     setSessionsHealth((prev) => failed(prev, result, at))
     return result.kind !== 'unauthorized'
-  }, [])
+  }, [syncMarks])
 
   const refreshInsights = useCallback(async () => {
     const result = await getInsights()
@@ -221,7 +257,9 @@ export function App() {
     }
     window.addEventListener('focus', retry)
     window.addEventListener('hashchange', onHash)
+    const stopFresh = onFreshToken(retry)
     return () => {
+      stopFresh()
       clearInterval(tick)
       window.removeEventListener('focus', retry)
       window.removeEventListener('hashchange', onHash)
@@ -229,18 +267,28 @@ export function App() {
   }, [retry])
 
   const host = data?.host ?? ''
-  const archived = new Set((data?.sessions ?? []).filter((s) => archive[`${host}:${s.name}`] !== undefined).map((s) => s.name))
+  const put = (data?.sessions ?? []).filter((s) => archive[`${host}:${s.name}`]?.on)
+  const blockedSince = (s: (typeof put)[number]) =>
+    laneOf(s, insights.get(s.name), seenAt(s.name), now) === 'blocked' && changeMark(s, insights.get(s.name)) * 1000 > archive[`${host}:${s.name}`].at
+  const returned = new Set(put.filter(blockedSince).map((s) => s.name))
+  const archived = new Set(put.filter((s) => !returned.has(s.name)).map((s) => s.name))
   const shown = (data?.sessions ?? []).filter((s) => !archived.has(s.name))
   const setArchived = (name: string, on: boolean) => {
-    const next = { ...archive }
-    if (on) next[`${host}:${name}`] = Date.now()
-    else delete next[`${host}:${name}`]
-    setArchive(next)
-    try {
-      localStorage.setItem(ARCHIVE_KEY, JSON.stringify(next))
-    } catch {
-      void 0
+    const stored = storedArchive()
+    const mark: ArchiveMark = { at: Math.max(Date.now(), (stored[`${host}:${name}`]?.at ?? 0) + 1), on }
+    const session = data?.sessions.find((s) => s.name === name)
+    const insight = insights.get(name)
+    if (on && session && insight) {
+      const result = outcomeOf(insight, laneOf(session, insight, seenAt(name), now))
+      const prs = insight.artifacts.filter((a) => /\/pull\/\d+/.test(a.url)).map(artifactName)
+      Object.assign(mark, { ...(result ? { result } : {}), ...(prs.length ? { prs } : {}), artifacts: insight.artifacts.length })
     }
+    const next = { ...stored, [`${host}:${name}`]: mark }
+    setArchive(next)
+    if (on) closeTerminal(name)
+    storeArchive(next)
+    unsynced.current = true
+    void syncMarks()
   }
   const lanes = new Map<Lane, number>()
   for (const s of shown) {
@@ -248,7 +296,8 @@ export function App() {
     lanes.set(lane, (lanes.get(lane) ?? 0) + 1)
   }
   const lane = (l: Lane) => lanes.get(l) ?? 0
-  const waiting = lane('blocked') + lane('ready')
+  const blocked = lane('blocked')
+  const counted = `${blocked > 0 ? `(${blocked}!) ` : ''}${lane('ready') > 0 ? `${lane('ready')} new · ` : ''}`
   useEffect(() => {
     try {
       localStorage.setItem(SIDEBAR_KEY, String(sidebarWidth))
@@ -258,9 +307,9 @@ export function App() {
   }, [sidebarWidth])
   useEffect(() => {
     const place = activeTab ?? host
-    document.title = `${waiting > 0 ? `(${waiting}) ` : ''}${place ? `${place} · ` : ''}devbox`
-    document.querySelector('link[rel="icon"]')?.setAttribute('href', waiting > 0 ? '/favicon-alert.svg' : '/favicon.svg')
-  }, [waiting, activeTab, host])
+    document.title = `${counted}${place ? `${place} · ` : ''}devbox`
+    document.querySelector('link[rel="icon"]')?.setAttribute('href', blocked > 0 ? '/favicon-alert.svg' : '/favicon.svg')
+  }, [counted, blocked, activeTab, host])
 
   const status = (
     <ConnectionStatus
@@ -310,6 +359,7 @@ export function App() {
         </h1>
         <WorkspacePalette
           sessions={data.sessions}
+          insights={insights}
           now={now}
           onOpen={openTerminal}
           onSessionsChanged={pollSessions}
@@ -326,6 +376,8 @@ export function App() {
             active={activeTab}
             onAttach={openTerminal}
             archived={archived}
+            returned={returned}
+            records={new Map([...archived].map((name) => [name, recordText(archive[`${host}:${name}`])]))}
             onArchive={setArchived}
           />
         </div>
@@ -348,6 +400,7 @@ export function App() {
           onSelect={setActiveTab}
           onClose={closeTerminal}
           onRevive={revive}
+          onArchive={(name) => setArchived(name, true)}
         />
         <div className="overview-wrap" hidden={activeTab !== null}>
           <Overview
@@ -358,6 +411,8 @@ export function App() {
             visible={activeTab === null}
             onOpen={openTerminal}
             onSeen={seen}
+            onArchive={(name) => setArchived(name, true)}
+            onRestore={(name) => setArchived(name, false)}
             onDock={openBeside}
           />
         </div>

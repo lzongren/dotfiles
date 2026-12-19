@@ -567,11 +567,12 @@ if [[ "$1" == "web" ]]; then
   fi
 
   if [ "$WEB_ACTION" = start ]; then
-    mkdir -p "$WEB_STATE_DIR"
+    (umask 077 && mkdir -p "$WEB_STATE_DIR")
   fi
   if [ -d "$WEB_STATE_DIR" ]; then
     WEB_STATE_DIR="$(cd -P "$WEB_STATE_DIR" && pwd)"
     WEB_STATE="$WEB_STATE_DIR/state.json"
+    [ "$WEB_ACTION" = start ] && chmod 700 "$WEB_STATE_DIR"
   fi
 
   web_state_field() {
@@ -600,6 +601,7 @@ if [[ "$1" == "web" ]]; then
 
   case "$WEB_ACTION" in
     stop)
+      rm -f "$WEB_STATE_DIR/token.json"
       [ -f "$WEB_STATE" ] || {
         echo "devbox web: not running"
         exit 0
@@ -727,6 +729,8 @@ if [[ "$1" == "web" ]]; then
     rm -f "$WEB_STATE"
   fi
 
+  umask 077
+  [ -f "$WEB_STATE_DIR/server.log" ] && chmod 600 "$WEB_STATE_DIR/server.log"
   if [ "$WEB_FOREGROUND" = 1 ]; then
     exec env DEVBOX_BIN="$_DEVBOX_BIN_DIR" DEVBOX_WEB_STATE="$WEB_STATE_DIR" \
       DEVBOX_WEB_PORT="$WEB_PORT" node "$WEB_DIR/dist-server/server/index.js"

@@ -186,3 +186,141 @@ SH
   [ "$status" -eq 0 ]
   [ -z "$output" ]
 }
+
+@test "refresh counts a session with two clients as attached" {
+  cat > "$MOCK_BIN/ssh" <<'SH'
+#!/bin/sh
+echo "1600000000|2|two-clients"
+echo "1600000100|0|no-clients"
+SH
+  chmod +x "$MOCK_BIN/ssh"
+
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" "$SESSIONS" --refresh-remote-cache
+  [ "$status" -eq 0 ]
+  grep -q '^devbox|attached|1600000000|two-clients|' "$MOCK_HOME/.cache/sessions/remote-entries"
+  grep -q '^devbox|detached|1600000100|no-clients|' "$MOCK_HOME/.cache/sessions/remote-entries"
+}
+
+@test "live listing counts a session with two clients as attached" {
+  cat > "$MOCK_BIN/ssh" <<SH
+#!/bin/sh
+echo "$NOW|2|two-clients"
+SH
+  chmod +x "$MOCK_BIN/ssh"
+
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" "$SESSIONS" --days 1
+  [ "$status" -eq 0 ]
+  printf '%s\n' "$output" | grep -Eq '^devbox +. attached +.*two-clients'
+}
+
+run_tty() {
+  run python3 -c '
+import os, pty, subprocess, sys
+m, s = pty.openpty()
+p = subprocess.Popen(sys.argv[1:], stdin=s, stdout=s, stderr=s)
+os.close(s)
+out = b""
+while True:
+    try:
+        d = os.read(m, 65536)
+    except OSError:
+        break
+    if not d:
+        break
+    out += d
+p.wait()
+sys.stdout.write(out.decode().replace("\r\n", "\n"))
+' "$@"
+}
+
+# Args: pid, claude registry status, session name
+claude_session() {
+  printf '{"pid":%s,"sessionId":"s%s","cwd":"%s/%s","startedAt":%s,"status":"%s","name":"%s"}\n' \
+    "$1" "$1" "$MOCK_HOME" "$3" "$STARTED_MS" "$2" "$3" > "$MOCK_HOME/.claude/sessions/$1.json"
+}
+
+@test "motd draws waiting and busy no dimmer than idle, in the needs-you and working colours" {
+  claude_session 201 waiting agent-waiting
+  claude_session 202 busy agent-busy
+  run_tty env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  waiting="$(grep 'agent-waiting' <<<"$output")"
+  busy="$(grep 'agent-busy' <<<"$output")"
+  idle="$(grep 'project-x' <<<"$output")"
+  [[ "$waiting" == *$'\033[1m\033[33m●'* ]]
+  [[ "$busy" == *$'\033[36m●'* ]]
+  [[ "$idle" == *$'\033[32m●'* ]]
+  [[ "$waiting$busy" != *$'\033[2m'·* ]]
+}
+
+@test "motd keeps yellow for waiting: detached rows are dim" {
+  mkdir -p "$MOCK_HOME/.cache/sessions"
+  printf 'devbox|detached|%s|remote-detached||mock-dev\n' "$NOW" > "$MOCK_HOME/.cache/sessions/remote-entries"
+  run_tty env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  detached="$(grep 'remote-detached' <<<"$output")"
+  [[ "$detached" == *$'\033[2m○'* ]]
+  [[ "$detached" != *$'\033[33m'* ]]
+}
+
+# Args: seconds ago to set as the remote cache mtime
+age_cache() {
+  local ts=$(( NOW - $1 )) stamp
+  stamp="$(date -r "$ts" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$ts" +%Y%m%d%H%M.%S)"
+  mkdir -p "$MOCK_HOME/.cache/sessions"
+  printf 'devbox|detached|%s|remote-aged||mock-dev\n' "$NOW" > "$MOCK_HOME/.cache/sessions/remote-entries"
+  touch -t "$stamp" "$MOCK_HOME/.cache/sessions/remote-entries"
+}
+
+@test "motd says how old its remote list is" {
+  age_cache 250
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == *"agent sessions:"*"remote as of 4m ago" ]]
+  [[ "$output" == *"remote-aged"* ]]
+}
+
+@test "motd says a remote list under a minute old is current" {
+  age_cache 5
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == *"remote as of just now" ]]
+}
+
+@test "motd says when its remote list is too old to show" {
+  age_cache $(( 2 * 86400 + 60 ))
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  [[ "${lines[0]}" == *"remote list is 2d old, not shown" ]]
+  [[ "$output" != *"remote-aged"* ]]
+}
+
+@test "motd without a remote cache prints no remote age" {
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"remote as of"* && "$output" != *"remote list is"* ]]
+}
+
+@test "motd lists sessions archived in devbox web last, under archived:, with what they left" {
+  mkdir -p "$MOCK_HOME/.cache/sessions" "$MOCK_HOME/.cache/devbox/web"
+  cat > "$MOCK_HOME/.cache/sessions/remote-entries" <<EOF2
+devbox|detached|$NOW|copy||mock-dev
+devbox|detached|$((NOW - 60))|ci||mock-dev
+devbox|detached|$((NOW - 120))|fix||mock-dev
+EOF2
+  printf 'mock-dev\tcopy\tstopped · 1 artifact\nother-host\tfix\t\n' > "$MOCK_HOME/.cache/devbox/web/archived.tsv"
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  rows="$(grep -n -E ' (copy|ci|fix) |^archived:' <<<"$output" | cut -d: -f2- | awk '{print ($1 == "archived:") ? "archived:" : $5}' | tr '\n' ' ')"
+  [ "$rows" = "ci fix archived: copy " ]
+  [[ "$(grep ' copy ' <<<"$output")" == *"stopped · 1 artifact" ]]
+}
+
+@test "motd without a devbox web archive prints no archived: line" {
+  mkdir -p "$MOCK_HOME/.cache/sessions"
+  printf 'devbox|detached|%s|copy||mock-dev\n' "$NOW" > "$MOCK_HOME/.cache/sessions/remote-entries"
+  run env HOME="$MOCK_HOME" PATH="$MOCK_BIN:$PATH" SESSIONS_NO_REFRESH=1 "$SESSIONS" --motd
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" copy "* ]]
+  [[ "$output" != *"archived:"* ]]
+}

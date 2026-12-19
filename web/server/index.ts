@@ -8,7 +8,6 @@ import {
   applySecurityHeaders,
   bearerToken,
   hostAllowed,
-  mintToken,
   originAllowed,
   tokenMatches,
 } from './auth.js'
@@ -20,6 +19,8 @@ import { allowed, localMirror, openable, parseRemoteRead, readMirror, readOutput
 import { readGhostty } from './ghostty.js'
 import type { InsightsResponse } from '../src/shared/types.js'
 import { DAY_RE, listDays, readNote, writeNote } from './notes.js'
+import { createMarksStore } from './marks.js'
+import { parseMarks } from '../src/shared/marks.js'
 import { createInsightsSource, probeScript } from './insights.js'
 import { isAgentChoice, isUploadName, SESSION_NAME_RE, UPLOAD_MAX, UPLOAD_TOO_LARGE } from '../src/shared/validate.js'
 import { parseUpload, uploadInput } from './upload.js'
@@ -27,7 +28,7 @@ import { listWorkspaces } from './workspaces.js'
 import { createSessionSource, RemoteUnreachableError } from './sessions.js'
 import { attachTerminalServer } from './terminal.js'
 import { serveStatic } from './static.js'
-import { removeState, writeState } from './state.js'
+import { keptToken, removeState, writeState } from './state.js'
 
 export interface AppOptions {
   port: number
@@ -54,7 +55,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 export async function createApp(opts: AppOptions): Promise<App> {
   const config = await loadConfig(opts.bin)
-  const token = mintToken()
+  const token = keptToken(opts.stateDir)
   const getSessions = createSessionSource(config.host, () => statusRaw(opts.bin))
   const probePath = path.resolve(opts.distRoot, '../probe/agent-probe.py')
   const getInsights = createInsightsSource(async () =>
@@ -72,6 +73,7 @@ export async function createApp(opts: AppOptions): Promise<App> {
     opts.notesDir ??
     process.env.DEVBOX_NOTES_DIR ??
     path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'devbox', 'notes')
+  const marks = createMarksStore(opts.stateDir)
 
   let boundPort = opts.port
   const server = createServer((req, res) => {
@@ -232,6 +234,30 @@ export async function createApp(opts: AppOptions): Promise<App> {
             if (err instanceof BodyError) refuse(err.status, 'bad_request', err.status === 413 ? UPLOAD_TOO_LARGE : err.message)
             else if (err instanceof RemoteUnreachableError) sendJson(res, 502, { error: 'remote_unreachable', message: err.message })
             else sendJson(res, 500, { error: 'write_failed', message: 'could not write the file' })
+          })
+        return
+      }
+      if (url.pathname === '/api/marks' && req.method === 'GET') {
+        marks
+          .load()
+          .then((body) => sendJson(res, 200, body))
+          .catch(() => sendJson(res, 500, { error: 'internal', message: 'could not read the archive' }))
+        return
+      }
+      if (url.pathname === '/api/marks' && req.method === 'POST') {
+        readJson(req, 1024 * 1024)
+          .then(async (raw) => {
+            const incoming = parseMarks(raw)
+            if (!incoming) return sendJson(res, 400, { error: 'bad_request', message: 'expected archive and seen maps' })
+            return sendJson(res, 200, await marks.merge(incoming))
+          })
+          .catch((err: unknown) => {
+            if (err instanceof BodyError) {
+              if (err.status === 413) res.setHeader('Connection', 'close')
+              sendJson(res, err.status, { error: 'bad_request', message: err.message })
+            } else {
+              sendJson(res, 500, { error: 'internal', message: 'could not save the archive' })
+            }
           })
         return
       }

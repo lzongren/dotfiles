@@ -75,8 +75,8 @@ describe('theme contrast (WCAG AA)', () => {
     for (const fg of fgs) expect(worst(fg, bg), `--${fg} on --${bg}`).toBeGreaterThanOrEqual(4.5)
   })
 
-  it('the working mark is at least 3:1 wherever it shows', () => {
-    for (const surface of ['bg', 'surface', 'tile', 'selected']) expect(worst('hl-type', surface), surface).toBeGreaterThanOrEqual(3)
+  it.each(['working', 'fresh'])('the --%s mark is at least 3:1 wherever it shows', (fg) => {
+    for (const surface of ['bg', 'surface', 'tile', 'selected']) expect(worst(fg, surface), surface).toBeGreaterThanOrEqual(3)
   })
 
   it('never fades content with partial opacity, which these checks cannot see', () => {
@@ -102,9 +102,19 @@ describe('theme contrast (WCAG AA)', () => {
 describe.each(PRESETS.flatMap((l) => [[`${l.label} dark`, l, 'dark'] as const, [`${l.label} light`, l, 'light'] as const]))(
   '%s accent',
   (_, look, mode) => {
+    const t = uiTokens(mode === 'dark' ? look.palette! : look.lightPalette!, false, look.gradient![mode], look.accent?.[mode])
+    const base = uiTokens(mode === 'dark' ? PRESETS[0].palette! : PRESETS[0].lightPalette!, false, PRESETS[0].gradient![mode], PRESETS[0].accent?.[mode])
+
     it('stands apart from the text, so accent-colored state still shows', () => {
-      const t = uiTokens(mode === 'dark' ? look.palette! : look.lightPalette!, false, look.gradient![mode], look.accent?.[mode])
       expect(contrast(t['--accent'], t['--text'])).toBeGreaterThanOrEqual(1.5)
+    })
+
+    it('leaves every state colour the same as in every other preset', () => {
+      for (const name of ['--bell', '--danger', '--working', '--fresh']) expect(t[name], name).toBe(base[name])
+    })
+
+    it('tints an error row at least as strongly as a waiting row', () => {
+      expect(contrast(t['--danger-bg'], t['--bg'])).toBeGreaterThanOrEqual(contrast(t['--bell-bg'], t['--bg']))
     })
   },
 )
@@ -138,7 +148,7 @@ describe.each(
 )('theme derived from %s (WCAG AA)', (_, palette, stops, accent, more) => {
   const t = uiTokens(palette, more, stops, accent)
   it('keeps every text token at least 4.5:1 on every surface', () => {
-    for (const fg of ['--text', '--dim', '--accent', '--bell', '--danger', '--grad-a', '--grad-b', '--grad-c']) {
+    for (const fg of ['--text', '--dim', '--accent', '--bell', '--danger', '--working', '--fresh', '--grad-a', '--grad-b', '--grad-c']) {
       for (const bg of ['--bg', '--surface', '--tile', '--raised', '--selected']) {
         expect(contrast(t[fg], t[bg]), `${fg} on ${bg}`).toBeGreaterThanOrEqual(4.5)
       }
@@ -148,8 +158,10 @@ describe.each(
     }
   })
 
-  it('keeps the working mark at least 3:1 wherever it shows', () => {
-    for (const bg of ['--bg', '--surface', '--tile', '--selected']) expect(contrast(t['--hl-type'], t[bg]), bg).toBeGreaterThanOrEqual(3)
+  it('keeps the working and new marks at least 3:1 wherever they show', () => {
+    for (const fg of ['--working', '--fresh']) {
+      for (const bg of ['--bg', '--surface', '--tile', '--selected', '--bell-bg', '--danger-bg']) expect(contrast(t[fg], t[bg]), `${fg} on ${bg}`).toBeGreaterThanOrEqual(3)
+    }
   })
 
   it('keeps every code highlight color at least 4.5:1 on the code background', () => {

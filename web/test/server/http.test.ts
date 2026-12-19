@@ -1,6 +1,6 @@
 import { get as httpGet } from 'node:http'
 import { connect } from 'node:net'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -155,6 +155,22 @@ describe('http server', () => {
     removeState(dir, process.pid + 1)
     expect(existsSync(path.join(dir, 'state.json'))).toBe(false)
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('writes its state file into a private dir it creates, never through a planted temp file', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'devbox-web-state5.'))
+    const dir = path.join(root, 'state')
+    const { writeState } = await import('../../server/state.js')
+    writeState(dir, { pid: process.pid, port: 1, token: 'first', version: '0' })
+    expect(statSync(dir).mode & 0o777).toBe(0o700)
+    const target = path.join(root, 'elsewhere')
+    writeFileSync(target, 'keep')
+    for (const name of ['state.json.tmp', `state.json.${process.pid}.tmp`]) symlinkSync(target, path.join(dir, name))
+    writeState(dir, { pid: process.pid, port: 2, token: 'second', version: '0' })
+    expect(readFileSync(target, 'utf8')).toBe('keep')
+    expect(JSON.parse(readFileSync(path.join(dir, 'state.json'), 'utf8'))).toMatchObject({ port: 2 })
+    expect(statSync(path.join(dir, 'state.json')).mode & 0o777).toBe(0o600)
+    rmSync(root, { recursive: true, force: true })
   })
 
   it('writes a 0600 state file on start and removes it on close', async () => {

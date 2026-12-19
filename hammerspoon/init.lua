@@ -2,7 +2,14 @@
 -- Refreshes every 30s. Draggable. Toggle with Ctrl+Opt+D.
 require("hs.ipc")
 
-local DEVBOX = os.getenv("HOME") .. "/Personal/dotfiles/bin/devbox"
+local function resolveDevbox()
+  local here = hs.fs.pathToAbsolute(debug.getinfo(1, "S").source:sub(2))
+  local beside = here and here:gsub("/hammerspoon/init%.lua$", "/bin/devbox")
+  if beside and beside ~= here and hs.fs.attributes(beside) then return beside end
+  return os.getenv("HOME") .. "/Personal/dotfiles/bin/devbox"
+end
+
+local DEVBOX = resolveDevbox()
 local REFRESH = 30 -- seconds
 
 -- Widget state
@@ -14,6 +21,7 @@ local widgetY = 60
 local widgetW = 320
 local dragTap = nil
 local currentSessions = {}
+local currentRows = {}
 
 -- Colors
 local bg = {red = 0.12, green = 0.12, blue = 0.14, alpha = 0.92}
@@ -45,16 +53,40 @@ local function shortenPath(path)
   return path
 end
 
+local function webArchive()
+  local home = os.getenv("HOME") or ""
+  local host = os.getenv("DEVBOX_HOST") or "dev"
+  local config = io.open(os.getenv("DEVBOX_CONFIG") or (home .. "/.config/devbox/config"))
+  if config then
+    for line in config:lines() do
+      host = line:match("^%s*export%s+DEVBOX_HOST=[\"']?([^\"'%s]+)") or line:match("^%s*DEVBOX_HOST=[\"']?([^\"'%s]+)") or host
+    end
+    config:close()
+  end
+  local dir = os.getenv("DEVBOX_WEB_STATE") or ((os.getenv("XDG_CACHE_HOME") or (home .. "/.cache")) .. "/devbox/web")
+  local archived = {}
+  local file = io.open(dir .. "/archived.tsv")
+  if file then
+    for line in file:lines() do
+      local h, n, record = line:match("^([^\t]*)\t([^\t]*)\t?(.*)$")
+      if h == host and n ~= "" then archived[n] = (record:gsub("%c", "")) end
+    end
+    file:close()
+  end
+  return archived
+end
+
 local function fetchSessions()
   local cmd = '/bin/bash -l -c "' .. DEVBOX .. ' status --raw" 2>/dev/null'
   local out, status = hs.execute(cmd)
-  if not status or not out or out == "" then return {} end
-  local sessions = {}
+  if not status or not out or out == "" then return {}, false end
+  local sessions, stored = {}, {}
+  local archived = webArchive()
   for line in out:gmatch("[^\n]+") do
     local name, att, act, bell, cmd_s, title, path =
       line:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|(.*)$")
     if name and name ~= "" then
-      table.insert(sessions, {
+      local s = {
         name = name,
         attached = (att ~= "0" and att ~= ""),
         activity = tonumber(act) or 0,
@@ -62,10 +94,13 @@ local function fetchSessions()
         cmd = cmd_s or "",
         title = title or "",
         path = path or ""
-      })
+      }
+      s.record = not s.bell and archived[name] or nil
+      table.insert(s.record and stored or sessions, s)
     end
   end
-  return sessions
+  for _, s in ipairs(stored) do table.insert(sessions, s) end
+  return sessions, true
 end
 
 -- Focus the Ghostty tab whose title contains "devbox:<name>". Tab titles are
@@ -99,8 +134,7 @@ local function clickSession(name)
   if focusSession(name) then return end
   -- No existing tab — open a new Ghostty window running devbox <name>.
   -- `ghostty -e` execs the command directly (no login wrapper).
-  local devbox = os.getenv("HOME") .. "/Personal/dotfiles/bin/devbox"
-  hs.task.new("/opt/homebrew/bin/ghostty", nil, {"-e", devbox, name}):start()
+  hs.task.new("/opt/homebrew/bin/ghostty", nil, {"-e", DEVBOX, name}):start()
 end
 
 -- Dragging: on mouseDown inside the canvas, follow the mouse with an eventtap
@@ -121,8 +155,8 @@ local function startDrag(clickY)
         if not moved then
           -- Click: map y offset to a session row
           local i = math.floor((clickY - 40) / 36) + 1 -- headerH+padY=40, lineH=36
-          local s = currentSessions[i]
-          if s then clickSession(s.name) end
+          local s = currentRows[i]
+          if s and s.name then clickSession(s.name) end
         end
         return false
       end
@@ -138,14 +172,23 @@ local function startDrag(clickY)
   dragTap:start()
 end
 
-local function drawWidget(sessions)
+local function drawWidget(sessions, reachable)
   if canvas then canvas:delete() end
 
   local now = os.time()
   local lineH = 36
   local headerH = 30
   local padY = 10
-  local h = headerH + padY + #sessions * lineH + 10
+  currentRows = {}
+  local shelved = false
+  for _, s in ipairs(sessions) do
+    if s.record and not shelved then
+      shelved = true
+      table.insert(currentRows, {})
+    end
+    table.insert(currentRows, s)
+  end
+  local h = headerH + padY + #currentRows * lineH + 10
   if #sessions == 0 then h = headerH + padY + 24 end
 
   canvas = hs.canvas.new({x = widgetX, y = widgetY, w = widgetW, h = h})
@@ -179,9 +222,12 @@ local function drawWidget(sessions)
   })
 
   local countText, countColor
-  if #sessions == 0 then
+  if not reachable then
     countText = "unreachable"
     countColor = redColor
+  elseif #sessions == 0 then
+    countText = "no sessions"
+    countColor = headerColor
   elseif bells > 0 then
     countText = "🔔 " .. bells .. " need attention"
     countColor = bellColor
@@ -200,49 +246,60 @@ local function drawWidget(sessions)
   })
 
   -- Sessions
-  for i, s in ipairs(sessions) do
-    local idle = ago(now, s.activity)
-    local idleSec = now - s.activity
-    local color
-    if s.bell then
-      color = bellColor -- needs attention: bright yellow
-    elseif s.attached and idleSec < 3600 then
-      color = greenColor
-    elseif s.attached then
-      color = orangeColor
+  for i, s in ipairs(currentRows) do
+    if not s.name then
+      canvas:appendElements({
+        type = "text",
+        text = hs.styledtext.new("archived:", {
+          font = {name = "Menlo", size = 10},
+          color = headerColor,
+        }),
+        frame = {x = 14, y = headerH + padY + (i - 1) * lineH + 12, w = widgetW - 28, h = 16},
+      })
     else
-      color = grayColor
+      local idle = ago(now, s.activity)
+      local idleSec = now - s.activity
+      local color
+      if s.bell then
+        color = bellColor -- needs attention: bright yellow
+      elseif s.attached and idleSec < 3600 then
+        color = greenColor
+      elseif s.attached then
+        color = orangeColor
+      else
+        color = grayColor
+      end
+
+      local icon
+      if s.bell then
+        icon = "🔔"
+      elseif s.attached then
+        icon = "●"
+      else
+        icon = "○"
+      end
+      local yPos = headerH + padY + (i - 1) * lineH
+
+      -- Session name line
+      canvas:appendElements({
+        type = "text",
+        text = hs.styledtext.new(icon .. " " .. s.name .. "  " .. (s.cmd ~= "" and s.cmd or "shell") .. " · " .. idle, {
+          font = {name = "Menlo", size = 12},
+          color = color,
+        }),
+        frame = {x = 14, y = yPos, w = widgetW - 28, h = 16},
+      })
+
+      -- Path line
+      canvas:appendElements({
+        type = "text",
+        text = hs.styledtext.new("  " .. shortenPath(s.path) .. ((s.record and s.record ~= "") and (" · " .. s.record) or ""), {
+          font = {name = "Menlo", size = 10},
+          color = pathColor,
+        }),
+        frame = {x = 14, y = yPos + 17, w = widgetW - 28, h = 14},
+      })
     end
-
-    local icon
-    if s.bell then
-      icon = "🔔"
-    elseif s.attached then
-      icon = "●"
-    else
-      icon = "○"
-    end
-    local yPos = headerH + padY + (i - 1) * lineH
-
-    -- Session name line
-    canvas:appendElements({
-      type = "text",
-      text = hs.styledtext.new(icon .. " " .. s.name .. "  " .. (s.cmd ~= "" and s.cmd or "shell") .. " · " .. idle, {
-        font = {name = "Menlo", size = 12},
-        color = color,
-      }),
-      frame = {x = 14, y = yPos, w = widgetW - 28, h = 16},
-    })
-
-    -- Path line
-    canvas:appendElements({
-      type = "text",
-      text = hs.styledtext.new("  " .. shortenPath(s.path), {
-        font = {name = "Menlo", size = 10},
-        color = pathColor,
-      }),
-      frame = {x = 14, y = yPos + 17, w = widgetW - 28, h = 14},
-    })
   end
 
   canvas:mouseCallback(function(_c, msg, _id, _x, y) -- luacheck: no unused args
@@ -254,8 +311,9 @@ local function drawWidget(sessions)
 end
 
 function refresh()
-  currentSessions = fetchSessions()
-  drawWidget(currentSessions)
+  local reachable
+  currentSessions, reachable = fetchSessions()
+  drawWidget(currentSessions, reachable)
 end
 
 -- Toggle visibility: Ctrl+Opt+D

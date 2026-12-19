@@ -112,9 +112,9 @@ A local dashboard of the remote tmux sessions, with in-browser terminals
 
 ```bash
 devbox web           # build if sources changed, start or reuse, open the URL
-devbox web url       # print the URL again (the token rotates per server start)
+devbox web url       # print the URL again (the token is kept across restarts for a day)
 devbox web status    # running?
-devbox web stop
+devbox web stop      # stop the server and retire its token
 ```
 
 Release installs keep their verified files immutable. On first launch, the
@@ -123,7 +123,7 @@ under `${XDG_CACHE_HOME:-~/.cache}/devbox/web/runtime/`, where `npm ci` and the
 build run. Source checkouts continue to build in their own `web/` directory.
 
 ```
-browser ──HTTP + WebSocket──► node server on 127.0.0.1:7733 (per-run token)
+browser ──HTTP + WebSocket──► node server on 127.0.0.1:7733 (token kept a day)
                                  ├─ session list  ◄── devbox status --raw
                                  ├─ agent details ◄── ssh HOST python3 -I - < web/probe/agent-probe.py
                                  └─ terminal tab  ◄── ssh -t HOST tmux attach
@@ -244,7 +244,12 @@ reads. Press `/` to search: Enter attaches a running session, starts the chosen 
 same rules as `devbox --cc <name>` from a synced root. Rows whose names don't
 match `[A-Za-z0-9][A-Za-z0-9_-]*` are listed but can't be attached from the
 web. The server binds 127.0.0.1 only; the token arrives in the URL
-fragment and every request must carry it. Override the port with
+fragment and every request must carry it. The server keeps its token in
+`token.json` (mode 0600) in its state dir, `${XDG_CACHE_HOME:-~/.cache}/devbox/web`,
+so a tab that was open before a restart keeps working. A token older than
+a day, or a token file anyone else can read, is replaced at the next start.
+`devbox web stop` deletes the file, so every link printed before it stops
+working and the next start mints a new token. Override the port with
 `DEVBOX_WEB_PORT` or `--port`.
 
 Drop files on a terminal tab, or on the open terminal, to copy them into
@@ -263,9 +268,11 @@ Can't reach HOST               ssh failed or timed out; the last sessions and
                                agent states stay on screen "as of N ago", and
                                it retries every 5 seconds
 The dashboard server isn't     the local server stopped; run devbox web
-  answering
-This tab's link has expired    the server restarted with a new token; run
-                               devbox web, or paste its new link into this tab
+  answering                    (Copy puts it on the clipboard)
+This tab's link has expired    the server has a new token, or the tab never
+                               had one; run devbox web (Copy puts it on the
+                               clipboard) and this tab picks up the new link
+                               by itself, or paste the new link into this tab
 Agent details unavailable      only the agent probe failed; tiles show the
                                sessions without agent states until it recovers
 Waiting on HOST                a refresh has had no answer for 3 seconds
@@ -508,8 +515,13 @@ jump to that session's Ghostty tab (or open one); drag anywhere to move it;
 ```bash
 brew install --cask hammerspoon
 mkdir -p ~/.hammerspoon
-cp hammerspoon/init.lua ~/.hammerspoon/init.lua   # or symlink
+ln -sf "$PWD/hammerspoon/init.lua" ~/.hammerspoon/init.lua
 ```
+
+Run that from your checkout. Through the symlink the widget runs the
+`bin/devbox` beside its real file, so a `git pull` reaches it on the next
+Hammerspoon reload. A copied `init.lua` falls back to
+`~/Personal/dotfiles/bin/devbox`.
 
 Grant Hammerspoon **Accessibility** permission (System Settings → Privacy &
 Security) — needed for click-to-focus and dragging. Force a refresh from a

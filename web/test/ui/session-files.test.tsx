@@ -8,10 +8,11 @@ import type { AgentInsight, Session } from '../../src/shared/types'
 const term = vi.hoisted(() => ({ focus: vi.fn(), paste: vi.fn(() => true), input: vi.fn() }))
 
 vi.mock('../../src/components/Terminal', () => ({
-  TerminalPane: ({ name, tools, side, ref }: { name: string; tools?: ReactNode; side?: ReactNode; ref?: Ref<TerminalHandle> }) => {
+  TerminalPane: ({ name, lead, tools, side, ref }: { name: string; lead?: ReactNode; tools?: ReactNode; side?: ReactNode; ref?: Ref<TerminalHandle> }) => {
     useImperativeHandle(ref, () => term)
     return (
       <div data-testid={`pane-${name}`}>
+        <p data-testid={`lead-${name}`}>{lead}</p>
         {tools}
         <div className="terminal-body">{side}</div>
       </div>
@@ -87,6 +88,14 @@ const tabs = (active: string, insights = INSIGHTS) => (
 const setup = (active = 'api') => render(tabs(active))
 
 describe('artifacts in a session tab', () => {
+  it('dates the line above the terminal, so an old summary does not read as what the agent is doing now', () => {
+    const insights = new Map(INSIGHTS)
+    insights.set('web', { session: 'web', agent: 'claude', state: 'working', commits: 0, artifacts: [], summary: 'Drafted the new copy.', summaryAt: sec(3 * 3600), askAt: sec(60) })
+    render(tabs('web', insights))
+    expect(screen.getByTestId('lead-web')).toHaveTextContent(/^3h ago · Drafted the new copy\.$/)
+    expect(screen.getByTestId('lead-api')).toHaveTextContent(/^Opened PR #7\.$/)
+  })
+
   it('counts the links and files it lists, and opens a file beside the terminal', async () => {
     setup()
     const toggle = within(screen.getByTestId('pane-api')).getByRole('button', { name: 'Artifacts 3' })
@@ -397,5 +406,29 @@ describe('a file open beside the terminal', () => {
       rerender(TWO_TABS(['web'], 'web'))
       expect(terminals).not.toHaveAttribute('data-resizing')
     })
+  })
+})
+
+describe('archive from a session tab', () => {
+  it('archives the open session from its terminal bar, with or without agent details', () => {
+    const onArchive = vi.fn()
+    render(
+      <TerminalTabs
+        tabs={['api', 'shell']}
+        active="shell"
+        sessions={[session('api'), session('shell')]}
+        insights={INSIGHTS}
+        now={NOW}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+        onArchive={onArchive}
+      />,
+    )
+    const archive = within(screen.getByTestId('pane-shell')).getByRole('button', { name: 'Archive shell' })
+    expect(archive).toHaveTextContent('Archive')
+    fireEvent.click(archive)
+    expect(onArchive).toHaveBeenCalledWith('shell')
+    fireEvent.click(within(screen.getByTestId('pane-api')).getByRole('button', { name: 'Archive api', hidden: true }))
+    expect(onArchive).toHaveBeenLastCalledWith('api')
   })
 })

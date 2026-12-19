@@ -1,3 +1,4 @@
+import type { SeenMarks } from './shared/marks'
 import type { AgentInsight, Artifact, Session } from './shared/types'
 
 export type Lane = 'blocked' | 'ready' | 'working' | 'recent' | 'parked'
@@ -10,10 +11,6 @@ const FIRST_VISIT_LOOKBACK = 12 * 3600
 export function changeMark(session: Session, insight: AgentInsight | undefined): number {
   if (!insight) return session.activityEpoch
   return insight.turnAt ?? insight.since ?? session.activityEpoch
-}
-
-export function sinceOf(session: Session, insight: AgentInsight | undefined, lane: Lane): number {
-  return lane === 'recent' || lane === 'parked' ? session.activityEpoch : changeMark(session, insight)
 }
 
 export function heardAt(session: Session, insight: AgentInsight | undefined): number {
@@ -37,7 +34,7 @@ export function asksYou(insight: AgentInsight | undefined, nowMs: number): boole
 export function laneOf(session: Session, insight: AgentInsight | undefined, seenAt: number, nowMs: number): Lane {
   if (insight?.state === 'waiting' || asksYou(insight, nowMs)) return 'blocked'
   if (insight?.state === 'working') return 'working'
-  if (Math.floor(nowMs / 1000) - session.activityEpoch >= PARK_AFTER) return 'parked'
+  if (Math.floor(nowMs / 1000) - changeMark(session, insight) >= PARK_AFTER) return 'parked'
   if (insight?.state === 'error') return 'blocked'
   if (!isFresh(session, insight, seenAt)) return 'recent'
   return insight?.state === 'ready' ? 'ready' : 'blocked'
@@ -83,6 +80,15 @@ export function markSeen(names: string[], mark: (name: string) => number, nowMs:
   write(stored)
 }
 
+export function seenMarks(nowMs: number): SeenMarks {
+  const stored = read(nowMs)
+  return { since: stored.since, sessions: { ...stored.sessions } }
+}
+
+export function adoptSeen(seen: SeenMarks): void {
+  write({ since: seen.since, sessions: { ...seen.sessions } })
+}
+
 export function projectOf(path: string): string {
   const home = /^(?:\/local)?\/home\/[^/]+|^\/Users\/[^/]+/.exec(path)
   if (!home) return `/${path.split('/').filter(Boolean)[0] ?? ''}`
@@ -94,6 +100,16 @@ export function artifactName(artifact: Pick<Artifact, 'label' | 'url'>): string 
   if (pull) return `PR #${pull[1]}`
   const last = artifact.url.split(/[/?#]/).filter(Boolean).pop() ?? artifact.label
   return /^\d+$/.test(last) ? `${artifact.label} ${last}` : last
+}
+
+export function outcomeOf(insight: AgentInsight | undefined, lane: Lane): string {
+  if (insight?.state !== 'ready' || (lane !== 'ready' && lane !== 'recent')) return ''
+  const start = insight.askAt
+  const opened = insight.artifacts
+    .filter((a) => start !== undefined && a.action === 'created' && a.first >= start && /\/pull\/\d+/.test(a.url))
+    .sort((a, b) => a.first - b.first)
+    .map((a) => artifactName(a).replace(/^PR /, ''))
+  return opened.length ? `PR ${opened.join(', ')} opened` : 'stopped'
 }
 
 function named(summary: string, artifact: Artifact): boolean {

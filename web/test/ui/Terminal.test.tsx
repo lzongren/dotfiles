@@ -887,6 +887,33 @@ describe('TerminalTabs', () => {
     expect(screen.getByRole('tab', { name: '1014_build' })).toHaveTextContent('quiet 23m')
   })
 
+  it('says how a finished turn ended on its tab and in its description, without changing the tab name', () => {
+    const base = { attached: false, clients: 0, activityEpoch: 0, bell: false, cmd: 'claude', title: '', path: '/w', attachable: true }
+    const pr = { label: 'PR', url: 'https://github.com/acme/ci/pull/201', at: 900, first: 900, hits: 1, said: true, action: 'created' }
+    const agent = { agent: 'claude' as const, artifacts: [pr], commits: 0, askAt: 600, turnAt: 1000 }
+    const insights = new Map([
+      ['ci', { ...agent, session: 'ci', state: 'ready' as const }],
+      ['fix', { ...agent, session: 'fix', state: 'ready' as const, artifacts: [{ ...pr, first: 100 }] }],
+      ['ask', { ...agent, session: 'ask', state: 'waiting' as const }],
+    ])
+    render(
+      <TerminalTabs
+        tabs={['ci', 'fix', 'ask']}
+        active="ci"
+        sessions={['ci', 'fix', 'ask'].map((name) => ({ ...base, name }))}
+        insights={insights}
+        now={1200_000}
+        seenAt={() => 500}
+        onSelect={() => {}}
+        onClose={() => {}}
+      />,
+    )
+    expect(screen.getByRole('tab', { name: 'ci' })).toHaveTextContent(/newPR #201 opened$/)
+    expect(screen.getByRole('tab', { name: 'ci' })).toHaveAccessibleDescription('new turn, PR #201 opened')
+    expect(screen.getByRole('tab', { name: 'fix' })).toHaveAccessibleDescription('new turn, stopped')
+    expect(screen.getByRole('tab', { name: 'ask' }).querySelector('.tab-outcome')).toBeNull()
+  })
+
   it('drops the date from tab labels and keeps the last word whole so a cut tab stays recognizable', () => {
     const names = ['1013_database_modernizer', '1014_SkillHarness_PerformanceFactory', 'shellprobe', 'x_averyveryverylongtail']
     render(<TerminalTabs tabs={names} active={null} sessions={[]} insights={new Map()} now={0} onSelect={() => {}} onClose={() => {}} />)

@@ -43,10 +43,12 @@ if [ -z "$raw" ]; then
   exit 0
 fi
 
+[ "$raw" = "No sessions." ] && raw=""
+
 # Raw format: name|attached|activity|bell|cmd|title|path (see lib.sh devbox_status_lines).
 # attached can be >1 (multiple clients), so compare against 0, not 1.
-total="$(wc -l <<<"$raw" | tr -d ' ')"
-attached="$(awk -F'|' '$2 != 0' <<<"$raw" | wc -l | tr -d ' ')"
+total="$(grep -c . <<<"$raw")"
+attached="$(awk -F'|' 'NF && $2 != 0' <<<"$raw" | wc -l | tr -d ' ')"
 bells="$(awk -F'|' '$4 == 1' <<<"$raw" | wc -l | tr -d ' ')"
 
 # Menu bar: yellow bell if any session needs attention, green if any attached.
@@ -58,10 +60,21 @@ else
   echo "⬡ 0/${total} | sfcolor=#888888"
 fi
 echo "---"
+[ "$total" -eq 0 ] && echo "No sessions. | color=#888888"
+
+DEVBOX_CONFIG="${DEVBOX_CONFIG:-$HOME/.config/devbox/config}"
+host="$(bash -c '[ -f "$1" ] && . "$1" >/dev/null 2>&1; printf "%s" "${DEVBOX_HOST:-dev}"' _ "$DEVBOX_CONFIG")"
+WEB_ARCHIVE="${DEVBOX_WEB_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devbox/web}/archived.tsv"
+
+archived_record() {
+  [ -r "$WEB_ARCHIVE" ] || return 1
+  awk -F'\t' -v h="$host" -v n="$1" '$1 == h && $2 == n { gsub(/[[:cntrl:]]/, "", $3); print $3; found = 1; exit } END { exit !found }' "$WEB_ARCHIVE"
+}
 
 now="$(date +%s)"
-while IFS='|' read -r name att act bell cmd _title path; do
-  [ -n "$name" ] || continue
+row() {
+  local name att act bell cmd path d idle color icon short note
+  IFS='|' read -r name att act bell cmd _ path <<<"$1"
 
   # Compact idle time
   d=$((now - act))
@@ -101,9 +114,30 @@ while IFS='|' read -r name att act bell cmd _title path; do
   # shellcheck disable=SC2088  # intentional display string, not a path to expand
   [ -z "$short" ] && short="~" || short="~/$short"
 
+  short="${short//|/¦}"
+  note="${2//|/¦}"
   echo "${icon} ${name} — ${cmd:-?} (${idle}) | sfcolor=${color} font=Menlo size=13"
-  echo "  ${short} | sfcolor=#555555 font=Menlo size=11"
+  echo "  ${short}${note:+ · $note} | sfcolor=#555555 font=Menlo size=11"
+}
+
+stored=()
+while IFS= read -r line; do
+  name="${line%%|*}"
+  bell="$(cut -d'|' -f4 <<<"$line")"
+  [ -n "$name" ] || continue
+  if [ "$bell" != 1 ] && record="$(archived_record "$name")"; then
+    stored+=("$record"$'\t'"$line")
+  else
+    row "$line"
+  fi
 done <<<"$raw"
+
+if [ "${#stored[@]}" -gt 0 ]; then
+  echo "archived: | color=#888888 size=11"
+  for e in "${stored[@]}"; do
+    row "${e#*$'\t'}" "${e%%$'\t'*}"
+  done
+fi
 
 echo "---"
 echo "Summarize (LLM) | terminal=true bash=$DEVBOX param1=status param2=--summary"

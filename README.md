@@ -13,8 +13,8 @@ MacVim/Vim configuration with modern plugins for code completion, linting, and f
 
 ### [Ghostty](ghostty/)
 Terminal emulator configuration.
-- Theme: Tomorrow Night Bright (matches MacVim)
-- Font: Hack Nerd Font 13pt
+- Theme: Catppuccin Latte in light mode, Catppuccin Mocha in dark mode, following the system
+- Font: JetBrains Mono Nerd Font 14pt
 - vim-style split navigation, tab switching, shell integration
 
 ### [bin](bin/)

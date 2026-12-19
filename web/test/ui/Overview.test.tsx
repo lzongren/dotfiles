@@ -161,8 +161,26 @@ describe('Overview sections', () => {
 
   it('names each card by its title and describes it with its state and summary', () => {
     renderOverview()
-    const card = screen.getByRole('button', { name: 'Newer turn' })
+    const card = screen.getByRole('button', { name: 'Newer turn stopped' })
     expect(card).toHaveAccessibleDescription(/New turn.*Report drafted in CR-9/)
+  })
+
+  it('says how a finished turn ended on its card and in its name, and tags no blocked or working card', () => {
+    const pr = (n: number, first: number) => ({ label: 'PR', url: `https://github.com/acme/ci/pull/${n}`, at: first, first, hits: 1, said: true, action: 'created' })
+    renderOverview({
+      sessions: [...SESSIONS, session('ci'), session('fix')],
+      insights: insights([
+        agent('ci', { title: 'Flaky e2e', askAt: sec(3600), turnAt: sec(300), artifacts: [pr(201, sec(900))] }),
+        agent('fix', { title: 'Retry budget', askAt: sec(3600), turnAt: sec(350), artifacts: [pr(184, sec(2 * 86400))] }),
+        agent('zed', { state: 'waiting', waitingFor: 'permission prompt', title: 'Blocked longest', since: sec(900), askAt: sec(3600), artifacts: [pr(5, sec(900))] }),
+      ]),
+    })
+    const ci = screen.getByRole('button', { name: 'Flaky e2e PR #201 opened' })
+    expect(ci.querySelector('.card-outcome')).toHaveTextContent('PR #201 opened')
+    expect(screen.getByRole('button', { name: 'Retry budget stopped' }).querySelector('.card-outcome')).toHaveTextContent('stopped')
+    expect(screen.getByRole('button', { name: 'Older turn stopped' })).toBeInTheDocument()
+    expect(within(screen.getByRole('region', { name: /Recent/ })).getByRole('button', { name: 'mid stopped' })).toBeInTheDocument()
+    for (const name of ['Blocked longest', 'Blocked lately', 'Started first', 'Started last']) expect(screen.getByRole('button', { name }).querySelector('.card-outcome')).toBeNull()
   })
 
   it('heads a tile with its session name when the title says nothing, shortens links, and names an unusual model only', () => {
@@ -177,10 +195,10 @@ describe('Overview sections', () => {
         ].map((a) => [a.session, a]),
       ),
     })
-    expect(screen.getByRole('button', { name: 'short' })).not.toHaveTextContent('CR')
-    expect(screen.getByRole('button', { name: 'see chat.example/…/C0123' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Tidy the release notes' })).not.toHaveTextContent('opus')
-    expect(screen.getByRole('button', { name: 'Rebuild the search index' })).toHaveTextContent('fable-5')
+    expect(screen.getByRole('button', { name: 'short stopped' })).not.toHaveTextContent('CR')
+    expect(screen.getByRole('button', { name: 'see chat.example/…/C0123 stopped' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Tidy the release notes stopped' })).not.toHaveTextContent('opus')
+    expect(screen.getByRole('button', { name: 'Rebuild the search index stopped' })).toHaveTextContent('fable-5')
   })
 
   it('says how long a working agent has been quiet, and spells out why one is blocked or failed', () => {
@@ -199,6 +217,8 @@ describe('Overview sections', () => {
     expect(screen.getByRole('button', { name: 'Stuck one' })).toHaveTextContent('Quiet for 20m')
     expect(screen.getByRole('button', { name: 'Blocked longest' })).toHaveTextContent('Waiting on you: permission prompt')
     expect(screen.getByRole('button', { name: 'Failed one' })).toHaveTextContent('Error: rate_limit')
+    const chip = (name: string) => screen.getByRole('button', { name }).querySelector('.session-chip')?.textContent ?? null
+    expect([chip('Blocked longest'), chip('Failed one'), chip('Stuck one'), chip('Busy one')]).toEqual(['Approve15m', 'Fix50s', null, null])
   })
 
   it('opens or marks a tile seen from its hover actions without adding tab stops', () => {
@@ -224,7 +244,7 @@ describe('Overview sections', () => {
 
   it('shows only artifacts someone mentioned on a card, the summary-named first', () => {
     renderOverview()
-    const pills = screen.getByRole('button', { name: 'Newer turn' }).querySelectorAll('.pill')
+    const pills = screen.getByRole('button', { name: 'Newer turn stopped' }).querySelectorAll('.pill')
     expect([...pills].map((p) => p.textContent)).toEqual(['CR-9', 'CR-7'])
   })
 
@@ -238,7 +258,7 @@ describe('Overview sections', () => {
 describe('Overview selection and seen', () => {
   it('shows the selected session in full with its artifacts ranked', () => {
     renderOverview()
-    fireEvent.click(screen.getByRole('button', { name: 'Newer turn' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn stopped' }))
     const details = within(screen.getByRole('article', { name: 'newer details' }))
     expect(details.getByText(/Report drafted in CR-9/)).toBeInTheDocument()
     expect(details.getAllByRole('link').map((l) => l.textContent?.split(' ')[0])).toEqual(['CR-9', 'CR-7', 'CR-1'])
@@ -247,7 +267,7 @@ describe('Overview selection and seen', () => {
   it('marks a fresh session seen after it has been open for two seconds', () => {
     vi.useFakeTimers()
     const { onSeen } = renderOverview()
-    fireEvent.click(screen.getByRole('button', { name: 'Newer turn' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn stopped' }))
     act(() => {
       vi.advanceTimersByTime(1900)
     })
@@ -266,9 +286,28 @@ describe('Overview selection and seen', () => {
 
   it('says when the selected session has gone', () => {
     const view = renderOverview()
-    fireEvent.click(screen.getByRole('button', { name: 'Older turn' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Older turn stopped' }))
     view.rerender({ sessions: SESSIONS.filter((s) => s.name !== 'older') })
     expect(screen.getByText('older has ended.')).toBeInTheDocument()
+  })
+
+  it("reads ages, Idle over a week and the Recent order from the agent's last turn, the same number in card and details", () => {
+    renderOverview({
+      sessions: [...SESSIONS, session('spike', { activityEpoch: sec(60) }), session('spike-b', { activityEpoch: sec(9 * 86400) })],
+      insights: insights([agent('spike', { title: 'Old spike', turnAt: sec(21 * 86400) }), agent('spike-b', { title: 'Fresh spike', turnAt: sec(90) })]),
+      seenAt: () => sec(0),
+    })
+    const parked = screen.getByRole('heading', { name: /Idle over a week/ }).closest('details')!
+    parked.open = true
+    fireEvent(parked, new Event('toggle'))
+    const card = screen.getByRole('button', { name: 'spike' })
+    expect(card.closest('details')).toBe(parked)
+    expect(card.querySelector('.card-age')).toHaveTextContent('21d')
+    fireEvent.click(card)
+    expect(screen.getByRole('article', { name: 'spike details' }).querySelector('.detail-state')).toHaveTextContent('Ready · 21d ago')
+    expect(within(screen.getByRole('region', { name: /Recent/ })).getByRole('button', { name: 'spike-b stopped' }).querySelector('.card-age')).toHaveTextContent('1m')
+    const recent = [...screen.getByRole('region', { name: /Recent/ }).querySelectorAll<HTMLElement>('.card')].map((c) => c.dataset.session)
+    expect(recent.indexOf('spike-b')).toBeLessThan(recent.indexOf('mid'))
   })
 
   it('holds the layout still while the pointer is over the lanes, then catches up', () => {
@@ -278,7 +317,27 @@ describe('Overview selection and seen', () => {
     view.rerender({ insights: insights([agent('older', { state: 'waiting', since: sec(5000), title: 'Older turn' })]) })
     expect(titles(/Needs you/)).toEqual(['zed', 'alpha'])
     expect(titles(/New since you looked/)).toEqual(['newer', 'older'])
+    expect(screen.getByRole('heading', { name: /^Needs you/ })).toHaveTextContent('Needs you 3')
+    expect(screen.getByRole('heading', { name: /^New since you looked/ })).toHaveTextContent('New since you looked 1')
+    const held = screen.getByRole('button', { name: /^Older turn/ })
+    expect(held.querySelector('.card-moved')).toHaveTextContent('→ Needs you')
+    expect(held).toHaveAccessibleName('Older turn → Needs you')
     fireEvent.mouseLeave(lanes)
+    expect(document.querySelector('.card-moved')).toBeNull()
+    expect(titles(/Needs you/)).toEqual(['older', 'zed', 'alpha'])
+    expect(titles(/New since you looked/)).toEqual(['newer'])
+  })
+
+  it('lets go of a held layout when the window comes back after you were away', () => {
+    const view = renderOverview()
+    const lanes = screen.getByRole('region', { name: /Needs you/ }).parentElement!
+    fireEvent.mouseEnter(lanes)
+    view.rerender({ insights: insights([agent('older', { state: 'waiting', since: sec(5000), title: 'Older turn' })]) })
+    expect(titles(/New since you looked/)).toEqual(['newer', 'older'])
+    act(() => {
+      window.dispatchEvent(new Event('blur'))
+      window.dispatchEvent(new Event('focus'))
+    })
     expect(titles(/Needs you/)).toEqual(['older', 'zed', 'alpha'])
     expect(titles(/New since you looked/)).toEqual(['newer'])
   })
@@ -303,7 +362,7 @@ describe('Overview selection and seen', () => {
     fireEvent.mouseEnter(lanes)
     view.rerender({ insights: insights([agent('old', { state: 'waiting', since: sec(30), title: 'Old one' })]) })
     expect(titles(/Needs you/)).toEqual(['zed', 'alpha'])
-    expect(screen.getByRole('button', { name: 'old' }).closest('details')).toBe(parked)
+    expect(screen.getByRole('button', { name: 'old → Needs you' }).closest('details')).toBe(parked)
   })
 
   it('walks a shelf that appears while held in the order it is drawn', () => {
@@ -361,13 +420,13 @@ describe('Overview details', () => {
       sessions: [session('billing-retry'), session('billing-refunds'), session('search')],
       insights: new Map([agent('billing-retry', { title: 'Retry queue' }), agent('billing-refunds', { title: 'Refund ledger' })].map((a) => [a.session, a])),
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Retry queue' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Retry queue stopped' }))
     const details = within(screen.getByRole('article', { name: 'billing-retry details' }))
     const related = within(details.getByRole('heading', { name: 'Same topic' }).parentElement!)
     expect(related.getAllByRole('button').map((b) => b.textContent)).toEqual([expect.stringContaining('billing-refunds')])
     fireEvent.click(related.getByRole('button'))
     expect(screen.getByRole('article', { name: 'billing-refunds details' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Refund ledger' })).toHaveFocus()
+    expect(screen.getByRole('button', { name: 'Refund ledger stopped' })).toHaveFocus()
   })
 
   it('leaves focus on the page when the picked session has no tile on screen, and reads each row line', () => {
@@ -375,7 +434,7 @@ describe('Overview details', () => {
       sessions: [session('billing-retry'), session('billing-old', { activityEpoch: sec(9 * 86400) }), session('search')],
       insights: new Map([agent('billing-retry', { title: 'Retry queue' }), agent('billing-old', { title: 'Old ledger' })].map((a) => [a.session, a])),
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Retry queue' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Retry queue stopped' }))
     const details = within(screen.getByRole('article', { name: 'billing-retry details' }))
     fireEvent.click(within(details.getByText('Same topic').parentElement!).getByRole('button'))
     expect(document.body).toHaveFocus()
@@ -384,6 +443,45 @@ describe('Overview details', () => {
     parked.open = true
     fireEvent(parked, new Event('toggle'))
     expect(screen.getByRole('button', { name: 'billing-old' })).toHaveAccessibleDescription(/Old ledger/)
+  })
+  it('archives the selected session from its details, leaves the next one unread, and offers Undo in its place', () => {
+    vi.useFakeTimers()
+    const onArchive = vi.fn()
+    const onRestore = vi.fn()
+    const view = renderOverview({ onArchive, onRestore })
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn stopped' }))
+    const archive = within(screen.getByRole('article', { name: 'newer details' })).getByRole('button', { name: 'Archive newer' })
+    expect(archive).toHaveAttribute('title', 'Archive (#)')
+    fireEvent.click(archive)
+    expect(onArchive).toHaveBeenCalledWith('newer')
+    view.rerender({ sessions: SESSIONS.filter((s) => s.name !== 'newer') })
+    expect(screen.queryByRole('article')).toBeNull()
+    expect(screen.queryByText(/has ended/)).toBeNull()
+    const undo = within(screen.getByRole('complementary', { name: 'session details' })).getByRole('button', { name: 'Undo archive newer' })
+    expect(undo).toHaveFocus()
+    expect(undo.parentElement).toHaveTextContent('Archived newer. Restore it with Undo here or from Archived in the sidebar.')
+    expect(screen.getByRole('status')).toHaveTextContent('Archived newer. Restore it with Undo here or from Archived in the sidebar.')
+    act(() => {
+      vi.advanceTimersByTime(5000)
+    })
+    expect(view.onSeen).not.toHaveBeenCalled()
+    fireEvent.click(undo)
+    expect(onRestore).toHaveBeenCalledWith('newer')
+    view.rerender({ sessions: SESSIONS })
+    expect(screen.getByRole('article', { name: 'newer details' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Undo archive/ })).toBeNull()
+    expect(screen.getByRole('status')).toHaveTextContent('Restored newer.')
+  })
+
+  it('drops the Undo note once the session is back from the sidebar, so archiving it again is announced again', () => {
+    const view = renderOverview({ onArchive: vi.fn(), onRestore: vi.fn() })
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn stopped' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Archive newer' }))
+    view.rerender({ sessions: SESSIONS.filter((s) => s.name !== 'newer') })
+    expect(screen.getByRole('status')).toHaveTextContent('Archived newer.')
+    view.rerender({ sessions: SESSIONS })
+    expect(screen.getByRole('status')).toHaveTextContent('')
+    expect(screen.queryByRole('button', { name: /^Undo archive/ })).toBeNull()
   })
 })
 
@@ -438,19 +536,19 @@ describe('Overview keyboard', () => {
 
   it('opens with Enter on a card and marks seen with e', () => {
     const { onOpen, onSeen } = renderOverview()
-    fireEvent.click(screen.getByRole('button', { name: 'Newer turn' }))
-    fireEvent.keyDown(screen.getByRole('button', { name: 'Newer turn' }), { key: 'e' })
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn stopped' }))
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Newer turn stopped' }), { key: 'e' })
     expect(onSeen).toHaveBeenCalledWith(['newer'])
-    fireEvent.keyDown(screen.getByRole('button', { name: 'Newer turn' }), { key: 'Enter', repeat: true })
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Newer turn stopped' }), { key: 'Enter', repeat: true })
     expect(onOpen).not.toHaveBeenCalled()
-    fireEvent.keyDown(screen.getByRole('button', { name: 'Newer turn' }), { key: 'Enter' })
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Newer turn stopped' }), { key: 'Enter' })
     expect(onOpen).toHaveBeenCalledWith('newer')
   })
 
   it('opens and marks seen the tile that has focus, not an older selection', () => {
     const { onOpen, onSeen, rerender } = renderOverview()
-    fireEvent.click(screen.getByRole('button', { name: 'Newer turn' }))
-    const older = screen.getByRole('button', { name: 'Older turn' })
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn stopped' }))
+    const older = screen.getByRole('button', { name: 'Older turn stopped' })
     older.focus()
     fireEvent.keyDown(older, { key: 'e' })
     expect(onSeen).toHaveBeenCalledWith(['older'])
@@ -462,17 +560,114 @@ describe('Overview keyboard', () => {
 
   it('leaves keys alone in inputs, on the detail buttons, with modifiers, and while hidden', () => {
     const { onOpen, rerender } = renderOverview()
-    fireEvent.click(screen.getByRole('button', { name: 'Newer turn' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn stopped' }))
     fireEvent.keyDown(screen.getByRole('button', { name: 'Mark seen' }), { key: 'Enter' })
     expect(onOpen).not.toHaveBeenCalled()
     const input = document.createElement('input')
     document.body.append(input)
     fireEvent.keyDown(input, { key: 'j' })
     fireEvent.keyDown(document.body, { key: 'j', metaKey: true })
-    expect(screen.getByRole('button', { name: 'Newer turn' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Newer turn stopped' })).toHaveAttribute('aria-pressed', 'true')
     rerender({ visible: false })
     fireEvent.keyDown(document.body, { key: 'j' })
-    expect(screen.getByRole('button', { name: 'Newer turn', hidden: true })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Newer turn stopped', hidden: true })).toHaveAttribute('aria-pressed', 'true')
     input.remove()
+  })
+
+  it('archives the focused tile or the selection with #, and names the key in the hint', () => {
+    const onArchive = vi.fn()
+    renderOverview({ onArchive })
+    expect(screen.getByText(/marks seen/).closest('.hint')).toHaveTextContent('# archives')
+    const older = screen.getByRole('button', { name: 'Older turn stopped' })
+    older.focus()
+    fireEvent.keyDown(older, { key: '#', shiftKey: true })
+    expect(onArchive).toHaveBeenCalledWith('older')
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn stopped' }))
+    fireEvent.keyDown(document.body, { key: '#', shiftKey: true })
+    expect(onArchive).toHaveBeenLastCalledWith('newer')
+  })
+
+  it('moves focus to the next tile after # without selecting it, then to the previous one after the last', () => {
+    const onArchive = vi.fn()
+    const two = [session('alpha'), session('beta', { activityEpoch: sec(30) })]
+    const view = renderOverview({ onArchive, sessions: two, insights: new Map() })
+    const card = (name: string) => document.querySelector<HTMLElement>(`.card[data-session="${name}"]`)
+    const [first, last] = [...document.querySelectorAll<HTMLElement>('.card')].map((c) => c.dataset.session!)
+    card(first)!.focus()
+    fireEvent.keyDown(card(first)!, { key: '#', shiftKey: true })
+    view.rerender({ sessions: two.filter((s) => s.name !== first) })
+    expect(card(last)).toHaveFocus()
+    expect(screen.queryByRole('article')).toBeNull()
+    view.rerender({ sessions: two })
+    card(last)!.focus()
+    fireEvent.keyDown(card(last)!, { key: '#', shiftKey: true })
+    view.rerender({ sessions: two.filter((s) => s.name !== last) })
+    expect(card(first)).toHaveFocus()
+    fireEvent.keyDown(card(first)!, { key: '#', shiftKey: true })
+    view.rerender({ sessions: [] })
+    expect(screen.queryByRole('article')).toBeNull()
+    expect(onArchive.mock.calls).toEqual([[first], [last], [first]])
+  })
+
+  it('archives with # on layouts that type it with Option, and never with Cmd or Ctrl', () => {
+    const onArchive = vi.fn()
+    renderOverview({ onArchive })
+    const older = screen.getByRole('button', { name: 'Older turn stopped' })
+    older.focus()
+    fireEvent.keyDown(older, { key: '#', metaKey: true })
+    fireEvent.keyDown(older, { key: '#', ctrlKey: true })
+    expect(onArchive).not.toHaveBeenCalled()
+    fireEvent.keyDown(older, { key: '#', altKey: true })
+    expect(onArchive).toHaveBeenCalledWith('older')
+  })
+
+  it('archives one session per # press, however long the key is held', () => {
+    const onArchive = vi.fn()
+    const view = renderOverview({ onArchive })
+    const first = document.querySelector<HTMLElement>('.card')!
+    first.focus()
+    fireEvent.keyDown(first, { key: '#', shiftKey: true })
+    view.rerender({ sessions: SESSIONS.filter((s) => s.name !== first.dataset.session) })
+    for (let i = 0; i < 3; i++) fireEvent.keyDown(document.activeElement ?? document.body, { key: '#', shiftKey: true, repeat: true })
+    expect(onArchive.mock.calls).toEqual([[first.dataset.session]])
+  })
+
+  it('archives with # only from a tile, the page, or the details pane, never from the sidebar or a hidden Overview', () => {
+    const onArchive = vi.fn()
+    const view = renderOverview({ onArchive })
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn stopped' }))
+    const nav = document.createElement('nav')
+    const row = document.createElement('button')
+    nav.append(row)
+    document.body.append(nav)
+    row.focus()
+    fireEvent.keyDown(row, { key: '#', shiftKey: true })
+    expect(onArchive).not.toHaveBeenCalled()
+    nav.remove()
+    fireEvent.keyDown(screen.getByRole('complementary', { name: 'session details' }), { key: '#', shiftKey: true })
+    expect(onArchive).toHaveBeenCalledWith('newer')
+    onArchive.mockClear()
+    view.rerender({ visible: false })
+    fireEvent.keyDown(document.body, { key: '#', shiftKey: true })
+    expect(onArchive).not.toHaveBeenCalled()
+  })
+
+  it('never archives with # from a text field, the notes, or a terminal', () => {
+    const onArchive = vi.fn()
+    renderOverview({ onArchive })
+    fireEvent.click(screen.getByRole('button', { name: 'Newer turn stopped' }))
+    const input = document.createElement('input')
+    const notes = document.createElement('textarea')
+    const terminals = document.createElement('div')
+    terminals.className = 'terminals'
+    const term = document.createElement('div')
+    term.tabIndex = 0
+    terminals.append(term)
+    document.body.append(input, notes, terminals)
+    for (const el of [input, notes, term]) fireEvent.keyDown(el, { key: '#', shiftKey: true })
+    expect(onArchive).not.toHaveBeenCalled()
+    input.remove()
+    notes.remove()
+    terminals.remove()
   })
 })

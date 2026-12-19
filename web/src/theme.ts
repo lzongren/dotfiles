@@ -77,7 +77,7 @@ const TOKENS = [
   '--bg', '--surface', '--tile', '--raised', '--selected', '--text', '--dim', '--accent', '--bell', '--border', '--control',
   '--term-bg', '--bell-bg', '--danger-bg', '--danger', '--on-accent', '--on-bell', '--on-danger', '--mono', '--term-pad',
   '--hl-keyword', '--hl-string', '--hl-number', '--hl-title', '--hl-type', '--hl-comment', '--hl-add', '--hl-del',
-  '--grad-a', '--grad-b', '--grad-c',
+  '--grad-a', '--grad-b', '--grad-c', '--working', '--fresh',
 ]
 const ANSI = [
   'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
@@ -159,6 +159,14 @@ function contrast(a: string, b: string): number {
   return (hi + 0.05) / (lo + 0.05)
 }
 
+function atLeast(bg: string, color: string, from: number, floor: number): string {
+  for (let t = from; t <= 0.4; t += 0.02) {
+    const c = mix(bg, color, t)
+    if (contrast(c, bg) >= floor) return c
+  }
+  return mix(bg, color, 0.4)
+}
+
 function readable(color: string, on: string[], min: number, toward: string): string {
   for (let t = 0; t <= 1; t += 0.05) {
     const c = mix(color, toward, t)
@@ -181,7 +189,7 @@ export function uiTokens(p: Palette, more = false, stops?: Stops, accent?: strin
   const raised = mix(bg, fg, 0.1)
   const selected = mix(bg, accent ?? stops?.[1] ?? p.ansi[4], dark ? 0.2 : 0.12)
   const bellBg = mix(bg, p.ansi[3], 0.2)
-  const dangerBg = mix(bg, p.ansi[1], 0.16)
+  const dangerBg = atLeast(bg, p.ansi[1], 0.16, contrast(bellBg, bg))
   const tints = [bellBg, dangerBg]
   const surfaces = [bg, surface, tile, raised, selected]
   const text = (color: string, extra: string[] = []) => readable(color, [...surfaces, ...extra], 4.6, edge)
@@ -201,6 +209,8 @@ export function uiTokens(p: Palette, more = false, stops?: Stops, accent?: strin
     '--grad-c': c,
     '--bell': text(p.ansi[dark ? 11 : 3], tints),
     '--danger': text(p.ansi[dark ? 9 : 1], tints),
+    '--working': text(p.ansi[dark ? 14 : 6], tints),
+    '--fresh': text(p.ansi[dark ? 10 : 2], tints),
     '--border': mix(bg, fg, more ? 0.35 : 0.16),
     '--control': readable(mix(bg, fg, more ? 0.6 : 0.4), [bg, surface], more ? 4.5 : 3.1, edge),
     '--term-bg': p.background,

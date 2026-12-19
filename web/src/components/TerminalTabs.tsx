@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type DragEvent } from 'react'
 import { explain, uploadFile } from '../api'
 import { useDismiss } from '../dismiss'
-import { heardAt, isFresh, openableCount, plain, shownArtifacts } from '../insights'
+import { heardAt, isFresh, laneOf, openableCount, outcomeOf, plain, shownArtifacts } from '../insights'
 import type { AgentInsight, Session } from '../shared/types'
 import { UPLOAD_MAX, UPLOAD_TOO_LARGE } from '../shared/validate'
 import { ago } from '../time'
@@ -170,6 +170,7 @@ export function TerminalTabs({
   onSelect,
   onClose,
   onRevive,
+  onArchive,
 }: {
   tabs: string[]
   active: string | null
@@ -184,6 +185,7 @@ export function TerminalTabs({
   onSelect: (name: string | null) => void
   onClose: (name: string) => void
   onRevive?: (name: string) => Promise<string | null>
+  onArchive?: (name: string) => void
 }) {
   const id = useId()
   const [filesOpen, setFilesOpen] = useState<string | null>(null)
@@ -353,7 +355,8 @@ export function TerminalTabs({
           const row = sessions.find((s) => s.name === tab)
           const insight = insights.get(tab)
           const tone = row ? toneOf(row, insight, isFresh(row, insight, seenAt(tab)), now) : 'idle'
-          const label = TONES[tone]
+          const outcome = row ? outcomeOf(insight, laneOf(row, insight, seenAt(tab), now)) : ''
+          const label = [TONES[tone], outcome].filter(Boolean).join(', ')
           const word = tone === 'quiet' && row ? `quiet ${ago(now, heardAt(row, insight))}` : WORDS[tone]
           return (
             <span key={tab} className="tab" data-active={tab === active} data-drop={over === tab} {...zone(tab)}>
@@ -383,6 +386,11 @@ export function TerminalTabs({
                 {word ? (
                   <span className="tab-word" data-tone={tone} aria-hidden="true">
                     {word}
+                  </span>
+                ) : null}
+                {outcome ? (
+                  <span className="tab-outcome" data-outcome={outcome === 'stopped' ? 'stopped' : 'pr'} aria-hidden="true">
+                    {outcome}
                   </span>
                 ) : null}
               </button>
@@ -441,11 +449,19 @@ export function TerminalTabs({
                 ) : undefined
               }
               focusSignal={tab === active ? focusSignal : 0}
-              lead={lead ? <span className="terminal-lead">{lead}</span> : undefined}
+              lead={
+                lead ? (
+                  <span className="terminal-lead">
+                    {insight?.summary && insight.summaryAt ? `${ago(now, insight.summaryAt)} ago · ` : ''}
+                    {lead}
+                  </span>
+                ) : undefined
+              }
               reconnectSignal={reconnectSignal}
-              tools={
+              tools={[
                 insight ? (
                   <div
+                    key="files"
                     className="term-files"
                     tabIndex={-1}
                     onKeyDown={dismiss.onKeyDown}
@@ -483,8 +499,14 @@ export function TerminalTabs({
                       </section>
                     ) : null}
                   </div>
-                ) : null
-              }
+                ) : null,
+                onArchive ? (
+                  <button key="archive" type="button" aria-label={`Archive ${tab}`} onClick={() => onArchive(tab)}>
+                    <Icon name="archive" size={14} />
+                    Archive
+                  </button>
+                ) : null,
+              ]}
             />
             {over === tab ? <div className="drop-hint">Drop to copy into {tab}'s folder</div> : null}
             <p className="drop-note" role="status">

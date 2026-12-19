@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useState, type CSSProperties } from 'react'
 import { getTheme } from '../api'
 import { useDismiss } from '../dismiss'
+import { setExperiments, useExperiments } from '../experiments'
 import type { Palette } from '../shared/types'
 import { Icon } from './Icon'
 import { applyLook, DEVBOX, ghosttyLook, MEDIA, mediaPrefs, PRESETS, savedLook, saveLook, uiTokens, type Look } from '../theme'
@@ -39,6 +40,7 @@ export function ThemePicker() {
   const [open, setOpen] = useState(false)
   const [failed, setFailed] = useState(false)
   const gallery = useId()
+  const experiments = useExperiments()
   const dismiss = useDismiss(open, () => setOpen(false), '.theme-picker')
 
   useEffect(() => {
@@ -103,10 +105,11 @@ export function ThemePicker() {
   const [current] = selected.label.split(' · ')
   return (
     <div className="theme-picker" tabIndex={-1} onKeyDown={dismiss.onKeyDown} onBlur={dismiss.onBlur}>
+      {experiments ? <span className="experiments-on">Experiments on</span> : null}
       <button
         type="button"
         className="theme-toggle"
-        title={`Theme: ${selected.label}${failed ? " (couldn't apply)" : ''}`}
+        title={`Theme: ${selected.label}${failed ? " (couldn't apply)" : ''}${experiments ? ' · Experiments on' : ''}`}
         aria-expanded={open}
         aria-controls={open ? gallery : undefined}
         onClick={() => setOpen(!open)}
@@ -115,44 +118,62 @@ export function ThemePicker() {
         <span className="visually-hidden">Theme</span>
       </button>
       {open ? (
-        <fieldset id={gallery} className="theme-gallery">
-          <legend>Theme</legend>
-          <div className="theme-cards">
-            {looks.map((look) => {
-              const [name, ...scheme] = look.label.split(' · ')
-              const checked = look.id === selected.id
-              return (
-                <label key={look.id} className="theme-card">
-                  <input
-                    type="radio"
-                    className="visually-hidden"
-                    name={gallery}
-                    value={look.id}
-                    checked={checked}
-                    onChange={() => {
-                      saveLook(look)
-                      setSelected(look)
-                    }}
-                  />
-                  <span className="theme-minis" aria-hidden="true">
-                    {minis.get(look.id)?.map(({ mode, p, tokens }) => <Mini key={mode} p={p} tokens={tokens} />)}
-                  </span>
-                  <span className="theme-name">
-                    {name}
-                    {checked ? <Icon name="check" size={14} /> : null}
-                  </span>
-                  {scheme.length ? <span className="theme-scheme"> {scheme.join(' · ')}</span> : null}
-                </label>
-              )
-            })}
+        <div id={gallery} className="theme-gallery">
+          <fieldset className="theme-set">
+            <legend>Theme</legend>
+            <div className="theme-cards">
+              {looks.map((look) => {
+                const [name, ...scheme] = look.label.split(' · ')
+                const checked = look.id === selected.id
+                return (
+                  <label key={look.id} className="theme-card">
+                    <input
+                      type="radio"
+                      className="visually-hidden"
+                      name={gallery}
+                      value={look.id}
+                      checked={checked}
+                      onChange={() => {
+                        saveLook(look)
+                        setSelected(look)
+                      }}
+                    />
+                    <span className="theme-minis" aria-hidden="true">
+                      {minis.get(look.id)?.map(({ mode, p, tokens }) => (
+                        <Mini key={mode} p={p} tokens={tokens} />
+                      ))}
+                    </span>
+                    <span className="theme-name">
+                      {name}
+                      {checked ? <Icon name="check" size={14} /> : null}
+                    </span>
+                    {scheme.length ? <span className="theme-scheme"> {scheme.join(' · ')}</span> : null}
+                  </label>
+                )
+              })}
+            </div>
+            {failed ? (
+              <p className="theme-note" role="status">
+                {current} couldn't be applied here, so the default colors are showing.
+              </p>
+            ) : null}
+            <p className="theme-note">Light or dark follows your system.</p>
+          </fieldset>
+          <div className="theme-experiments">
+            <label className="theme-switch">
+              <input
+                type="checkbox"
+                role="switch"
+                className="visually-hidden"
+                checked={experiments}
+                onChange={(event) => setExperiments(event.target.checked)}
+              />
+              <span className="theme-switch-track" aria-hidden="true" />
+              Experiments
+            </label>
+            <p className="theme-note">Shows features that are still being tried. Off unless you turn it on.</p>
           </div>
-          {failed ? (
-            <p className="theme-note" role="status">
-              {current} couldn't be applied here, so the default colors are showing.
-            </p>
-          ) : null}
-          <p className="theme-note">Light or dark follows your system.</p>
-        </fieldset>
+        </div>
       ) : null}
     </div>
   )

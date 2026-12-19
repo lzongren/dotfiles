@@ -152,7 +152,7 @@ refresh_remote_cache() {
   while IFS='|' read -r activity attached sname; do
     [[ -z "$sname" ]] && continue
     status="detached"
-    [[ "$attached" == "1" ]] && status="attached"
+    [[ "$attached" =~ ^[1-9][0-9]*$ ]] && status="attached"
     printf 'devbox|%s|%s|%s||%s\n' "$status" "$activity" "$sname" "$DEVBOX_HOST"
   done <<<"$remote_out" >"$tmp"
 
@@ -173,12 +173,14 @@ if [[ -t 1 ]]; then
   D=$'\033[2m'
   G=$'\033[32m'
   Y=$'\033[33m'
+  C=$'\033[36m'
   Z=$'\033[0m'
 else
   B=''
   D=''
   G=''
   Y=''
+  C=''
   Z=''
 fi
 
@@ -265,6 +267,7 @@ fi
 # every remote session at login. The config file is the real "remote configured"
 # signal and its presence does not depend on PATH ordering.
 DEVBOX_CONFIG="${DEVBOX_CONFIG:-$HOME/.config/devbox/config}"
+remote_stamp=""
 if [[ "$SHOW_REMOTE" == "true" && -f "$DEVBOX_CONFIG" ]]; then
   if [[ "$MOTD" == "true" ]]; then
     cache_age=-1
@@ -275,6 +278,13 @@ if [[ "$SHOW_REMOTE" == "true" && -f "$DEVBOX_CONFIG" ]]; then
         while IFS= read -r line; do
           [[ -n "$line" ]] && entries+=("$line")
         done <"$REMOTE_CACHE"
+        if ((cache_age < 60)); then
+          remote_stamp="remote as of just now"
+        else
+          remote_stamp="remote as of $(ago "$cache_mtime") ago"
+        fi
+      else
+        remote_stamp="remote list is $(ago "$cache_mtime") old, not shown"
       fi
     fi
 
@@ -295,7 +305,7 @@ if [[ "$SHOW_REMOTE" == "true" && -f "$DEVBOX_CONFIG" ]]; then
       while IFS='|' read -r activity attached sname; do
         [[ -z "$sname" ]] && continue
         status="detached"
-        [[ "$attached" == "1" ]] && status="attached"
+        [[ "$attached" =~ ^[1-9][0-9]*$ ]] && status="attached"
         entries+=("devbox|${status}|${activity}|${sname}||${DEVBOX_HOST}")
       done <<<"$remote_out"
     fi
@@ -358,18 +368,23 @@ if [[ -z "${sorted[0]+x}" ]]; then
 fi
 
 if [[ "$MOTD" == "true" ]]; then
-  printf '%s⚡ Recent agent sessions:%s\n' "$B" "$Z"
+  printf '%s⚡ Recent agent sessions:%s%s\n' "$B" "$Z" "${remote_stamp:+  ${D}${remote_stamp}${Z}}"
 else
   printf '%s%-8s %-10s %-5s %-24s %s%s\n' "$B" "TYPE" "STATUS" "AGO" "NAME" "PATH" "$Z"
 fi
 
-for e in "${sorted[@]+"${sorted[@]}"}"; do
-  IFS='|' read -r type status ts name cwd extra <<<"$e"
+WEB_ARCHIVE="${DEVBOX_WEB_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devbox/web}/archived.tsv"
+
+print_row() {
+  local type status ts name cwd extra sc age display_path
+  IFS='|' read -r type status ts name cwd extra <<<"$1"
 
   # Color by status
   case "$status" in
+    waiting) sc="${B}${Y}●${Z}" ;;
+    busy) sc="${C}●${Z}" ;;
     idle | active | attached) sc="${G}●${Z}" ;;
-    detached) sc="${Y}○${Z}" ;;
+    detached) sc="${D}○${Z}" ;;
     *) sc="${D}·${Z}" ;;
   esac
 
@@ -378,5 +393,62 @@ for e in "${sorted[@]+"${sorted[@]}"}"; do
   # Truncate name
   [[ ${#name} -gt 24 ]] && name="${name:0:21}..."
 
-  printf '%-8s %s %-9s %-5s %-24s %s\n' "$type" "$sc" "$status" "$age" "$name" "${D}${display_path}${Z}"
-done
+  printf '%-8s %s %-9s %-5s %-24s %s\n' "$type" "$sc" "$status" "$age" "$name" "${D}${display_path}${2:+  · $2}${Z}"
+}
+
+split_archived() {
+  awk '
+    FILENAME == ARGV[1] {
+      t = index($0, "\t")
+      if (!t) next
+      h = substr($0, 1, t - 1)
+      rest = substr($0, t + 1)
+      t = index(rest, "\t")
+      if (t) {
+        n = substr(rest, 1, t - 1)
+        r = substr(rest, t + 1)
+      } else {
+        n = rest
+        r = ""
+      }
+      gsub(/[[:cntrl:]]/, "", r)
+      if (!((h, n) in rec)) rec[h, n] = r
+      next
+    }
+    {
+      split($0, f, "|")
+      extra = $0
+      for (i = 0; i < 5; i++) {
+        p = index(extra, "|")
+        if (!p) {
+          extra = ""
+          break
+        }
+        extra = substr(extra, p + 1)
+      }
+      if (f[1] == "devbox" && ((extra, f[4]) in rec)) print "A\t" rec[extra, f[4]] "\t" $0
+      else print "L\t" $0
+    }
+  ' "$WEB_ARCHIVE" -
+}
+
+stored=()
+if [[ -r "$WEB_ARCHIVE" && -n "${sorted[0]+x}" ]]; then
+  while IFS= read -r line; do
+    case "$line" in
+      A$'\t'*) stored+=("${line#A$'\t'}") ;;
+      *) print_row "${line#L$'\t'}" ;;
+    esac
+  done < <(printf '%s\n' "${sorted[@]}" | split_archived)
+else
+  for e in "${sorted[@]+"${sorted[@]}"}"; do
+    print_row "$e"
+  done
+fi
+
+if [[ -n "${stored[0]+x}" ]]; then
+  printf '%sarchived:%s\n' "$D" "$Z"
+  for e in "${stored[@]}"; do
+    print_row "${e#*$'\t'}" "${e%%$'\t'*}"
+  done
+fi

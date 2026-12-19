@@ -64,6 +64,40 @@ describe('SessionList', () => {
     expect(onArchive).toHaveBeenLastCalledWith('old', false)
   })
 
+  it('restores an archived row from its own Restore button without a right-click', () => {
+    const onArchive = vi.fn()
+    const onAttach = vi.fn()
+    render(<SessionList sessions={ROWS} now={NOW * 1000} active={null} onAttach={onAttach} archived={new Set(['old'])} onArchive={onArchive} />)
+    expect(screen.queryByRole('button', { name: 'Restore old' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /^Archived 1/ }))
+    const restore = within(screen.getByRole('group', { name: /^Archived 1/ })).getByRole('button', { name: 'Restore old' })
+    expect(restore).toHaveTextContent('Restore')
+    restore.focus()
+    expect(restore).toHaveFocus()
+    fireEvent.click(restore)
+    expect(onArchive).toHaveBeenCalledWith('old', false)
+    expect(onAttach).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: 'Restore cc-demo' })).toBeNull()
+  })
+
+  it('says how an archived row ended once, from its record, and still shows a newer outcome that differs', () => {
+    const pr = { label: 'PR #5', url: 'https://git.example/acme/x/pull/5', at: NOW - 60, first: NOW - 60, hits: 1, said: true, action: 'created' as const }
+    const ready = (name: string, artifacts: AgentInsight['artifacts']): AgentInsight => ({ session: name, agent: 'claude', state: 'ready', askAt: NOW - 600, turnAt: NOW - 120, title: 'Done', artifacts, commits: 0 })
+    const rows = [session({ name: 'copy', cmd: 'claude' }), session({ name: 'ship', cmd: 'claude' })]
+    const insights = new Map([['copy', ready('copy', [])], ['ship', ready('ship', [pr])]])
+    const records = new Map([['copy', 'stopped · 1 artifact'], ['ship', 'stopped']])
+    render(<SessionList sessions={rows} insights={insights} now={NOW * 1000} active={null} onAttach={vi.fn()} archived={new Set(['copy', 'ship'])} records={records} onArchive={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: /^Archived 2/ }))
+    const shelf = within(screen.getByRole('group', { name: /^Archived 2/ }))
+    const copy = shelf.getByRole('button', { name: /^copy/ })
+    expect(copy.querySelector('.session-outcome')).toBeNull()
+    expect(copy).toHaveAccessibleName(expect.stringContaining('archived: stopped · 1 artifact'))
+    expect(copy.querySelector('.visually-hidden')!.textContent!.match(/stopped/g)).toHaveLength(1)
+    const ship = shelf.getByRole('button', { name: /^ship/ })
+    expect(ship.querySelector('.session-outcome')).toHaveTextContent('PR #5 opened')
+    expect(ship).toHaveAccessibleName(expect.stringContaining(', PR #5 opened, '))
+  })
+
   it('closes the right-click menu on Escape without archiving', () => {
     const onArchive = vi.fn()
     render(<SessionList sessions={ROWS} now={NOW * 1000} active={null} onAttach={vi.fn()} archived={new Set()} onArchive={onArchive} />)
@@ -168,6 +202,72 @@ describe('SessionList', () => {
     expect(screen.getByRole('button', { name: /ancient/ })).toBeInTheDocument()
   })
 
+  it('gives each row that needs you a chip with what to do and how long it has waited, and keeps calm rows to one line with their title', () => {
+    const agent = (name: string, over: Partial<AgentInsight>): [string, AgentInsight] => [name, { session: name, agent: 'claude', artifacts: [], commits: 0, state: 'ready', ...over }]
+    const insights = new Map<string, AgentInsight>([
+      agent('ask', { state: 'waiting', since: NOW - 600, waitingFor: 'question', title: 'Pick a baseline' }),
+      agent('perm', { state: 'waiting', since: NOW - 120, waitingFor: 'permission to run npm install' }),
+      agent('boom', { state: 'error', since: NOW - 3600, error: 'rate_limit' }),
+      agent('calm', { title: 'Tidy the docs', turnAt: NOW - 300 }),
+    ])
+    const sessions = ['ask', 'perm', 'boom', 'calm'].map((name) => session({ name, cmd: 'claude' }))
+    render(<SessionList sessions={sessions} insights={insights} now={NOW * 1000} seenAt={() => NOW} active="perm" onAttach={vi.fn()} />)
+    const chip = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name}`) }).querySelector('.session-chip')?.textContent
+    expect([chip('ask'), chip('perm'), chip('boom')]).toEqual(['Answer10m', 'Approve2m', 'Fix1h'])
+    const ask = screen.getByRole('button', { name: /^ask/ })
+    expect(ask.querySelector('.session-why')).toHaveTextContent(/^Question.*Pick a baseline$/)
+    expect(ask).toHaveAccessibleName('ask 10m Question , Pick a baseline')
+    expect(screen.getByRole('button', { name: /^perm/ }).title.split('\n').slice(0, 2)).toEqual(['perm', 'Permission to run npm install'])
+    expect(screen.getByRole('button', { name: /^perm/ })).toHaveAccessibleName(/^perm 2m Permission to run npm install/)
+    const calm = screen.getByRole('button', { name: /^calm/ })
+    expect(calm.querySelector('.session-chip')).toBeNull()
+    expect(calm.querySelector('.session-why')).toBeNull()
+    expect(calm.querySelector('.session-title')).toHaveTextContent('Tidy the docs')
+  })
+
+  it('says how a finished turn ended on its row and in its name, PR opened or stopped, and tags nothing that is waiting or failed', () => {
+    const pr = (n: number, first: number) => ({ label: 'PR', url: `https://github.com/acme/ci/pull/${n}`, at: first, first, hits: 1, said: true, action: 'created' })
+    const agent = (name: string, over: Partial<AgentInsight>): [string, AgentInsight] => [name, { session: name, agent: 'claude', artifacts: [], commits: 0, state: 'ready', askAt: NOW - 3600, turnAt: NOW - 600, ...over }]
+    const insights = new Map<string, AgentInsight>([
+      agent('ci', { title: 'Flaky e2e', artifacts: [pr(201, NOW - 900)] }),
+      agent('fix', { title: 'Retry budget', artifacts: [pr(184, NOW - 2 * 86400)] }),
+      agent('seen', { title: 'Seen turn', turnAt: NOW - 5000 }),
+      agent('ask', { state: 'waiting', waitingFor: 'question', artifacts: [pr(9, NOW - 900)] }),
+      agent('boom', { state: 'error', error: 'rate_limit', artifacts: [pr(8, NOW - 900)] }),
+      agent('busy', { state: 'working', since: NOW - 60, artifacts: [pr(7, NOW - 900)] }),
+    ])
+    const sessions = ['ci', 'fix', 'seen', 'ask', 'boom', 'busy'].map((name) => session({ name, cmd: 'claude' }))
+    render(<SessionList sessions={sessions} insights={insights} now={NOW * 1000} seenAt={() => NOW - 1000} active={null} onAttach={vi.fn()} />)
+    const row = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name}\\b`) })
+    const outcome = (name: string) => row(name).querySelector('.session-outcome')?.textContent ?? null
+    expect(['ci', 'fix', 'seen', 'ask', 'boom', 'busy'].map(outcome)).toEqual(['PR #201 opened', 'stopped', 'stopped', null, null, null])
+    expect(row('ci')).toHaveAccessibleName('ci 10m , new, PR #201 opened, Flaky e2e')
+    expect(row('fix')).toHaveAccessibleName(/, new, stopped, Retry budget$/)
+    expect(row('seen')).toHaveAccessibleName('seen 1h , stopped, Seen turn')
+    expect(row('ci').querySelector('.state-icon')?.innerHTML).not.toMatch(/path/)
+  })
+
+  it("ages, parks and orders rows by the agent's last turn, not by tmux redrawing the pane", () => {
+    const turn = (name: string, ago: number): [string, AgentInsight] => [name, { session: name, agent: 'claude', state: 'ready', turnAt: NOW - ago, artifacts: [], commits: 0 }]
+    const insights = new Map([turn('spike', 21 * 86400), turn('live', 120), turn('mid', 600)])
+    const sessions = [
+      session({ name: 'spike', cmd: 'claude', activityEpoch: NOW - 60 }),
+      session({ name: 'live', cmd: 'claude', activityEpoch: NOW - 3 * 86400 }),
+      session({ name: 'mid', cmd: 'claude', activityEpoch: NOW - 30 }),
+      session({ name: 'sh', activityEpoch: NOW - 300 }),
+    ]
+    render(<SessionList sessions={sessions} insights={insights} now={NOW * 1000} seenAt={() => NOW} active={null} onAttach={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: /Idle over a week/ }))
+    const idle = within(screen.getByRole('group', { name: /Idle over a week 1/ }))
+    expect(idle.getByRole('button', { name: /^spike/ }).querySelector('.session-idle')).toHaveTextContent('21d')
+    const recent = within(screen.getByRole('group', { name: /^Recent/ })).getAllByRole('button')
+    expect(recent.map((r) => [r.querySelector('.session-name')?.textContent, r.querySelector('.session-idle')?.textContent])).toEqual([
+      ['live', '2m'],
+      ['sh', '5m'],
+      ['mid', '10m'],
+    ])
+  })
+
   it('keeps a row in its section while held so nothing moves under the pointer, then moves it', () => {
     const working = new Map<string, AgentInsight>([['b', { session: 'b', agent: 'claude', artifacts: [], commits: 0, state: 'working', since: NOW - 60 }]])
     const sessions = [session({ name: 'a', activityEpoch: NOW - 10 }), session({ name: 'b', cmd: 'claude' }), session({ name: 'c', activityEpoch: NOW - 50 })]
@@ -178,10 +278,52 @@ describe('SessionList', () => {
     const reordered = [session({ name: 'a', activityEpoch: NOW - 90 }), sessions[1], sessions[2]]
     view.rerender(<SessionList sessions={reordered} insights={waiting} {...props} />)
     const headings = () => screen.getAllByRole('heading').map((h) => h.textContent)
-    expect(headings()).toEqual(['Nothing needs you', 'Working 1', 'Recent 2'])
+    expect(headings()).toEqual(['Needs you 1', 'Working 0', 'Recent 2'])
+    const held = within(screen.getByRole('group', { name: 'Working 0' })).getByRole('button', { name: /^b/ })
+    expect(held.querySelector('.session-moved')).toHaveTextContent('→ Needs you')
+    expect(held).toHaveAccessibleName(/^b → Needs you/)
     expect(within(screen.getByRole('group', { name: 'Recent 2' })).getAllByRole('button').map((r) => r.querySelector('.session-name')?.textContent)).toEqual(['a', 'c'])
     fireEvent.mouseLeave(screen.getByRole('navigation'))
     expect(headings()).toEqual(['Needs you 1', 'Recent 2'])
+    expect(document.querySelector('.session-moved')).toBeNull()
+  })
+
+  it('names where a held row is going with the same words as the group it is going to', () => {
+    const working = new Map<string, AgentInsight>([['b', { session: 'b', agent: 'claude', artifacts: [], commits: 0, state: 'working', since: NOW - 60 }]])
+    const sessions = [session({ name: 'a', activityEpoch: NOW - 10 }), session({ name: 'b', cmd: 'claude' })]
+    const props = { sessions, now: NOW * 1000, seenAt: () => NOW - 3600, active: null, onAttach: vi.fn() }
+    const view = render(<SessionList insights={working} {...props} />)
+    fireEvent.mouseEnter(screen.getByRole('navigation'))
+    const done = new Map([['b', { ...working.get('b')!, state: 'ready' as const, turnAt: NOW - 5 }]])
+    view.rerender(<SessionList insights={done} {...props} />)
+    const held = within(screen.getByRole('group', { name: 'Working 0' })).getByRole('button', { name: /^b/ })
+    expect(held.querySelector('.session-moved')).toHaveTextContent('→ New since you looked')
+    expect(screen.getByRole('heading', { name: /^New since you looked/ })).toBeInTheDocument()
+  })
+
+  it('lets go of a held layout when the window comes back after you were away, and holds again once the pointer moves', () => {
+    const insight = (state: AgentInsight['state']) => new Map<string, AgentInsight>([['b', { session: 'b', agent: 'claude', artifacts: [], commits: 0, state, since: NOW - 60 }]])
+    const sessions = [session({ name: 'a', activityEpoch: NOW - 10 }), session({ name: 'b', cmd: 'claude' })]
+    const props = { sessions, now: NOW * 1000, seenAt: () => NOW, active: null, onAttach: vi.fn() }
+    const view = render(<SessionList insights={insight('working')} {...props} />)
+    const nav = screen.getByRole('navigation')
+    fireEvent.mouseEnter(nav)
+    fireEvent.mouseMove(nav, { clientX: 20, clientY: 40 })
+    view.rerender(<SessionList insights={insight('waiting')} {...props} />)
+    const headings = () => screen.getAllByRole('heading').map((h) => h.textContent)
+    expect(headings()).toEqual(['Needs you 1', 'Working 0', 'Recent 1'])
+    act(() => {
+      window.dispatchEvent(new Event('blur'))
+      window.dispatchEvent(new Event('focus'))
+    })
+    expect(headings()).toEqual(['Needs you 1', 'Recent 1'])
+    fireEvent.mouseMove(nav, { clientX: 20, clientY: 40 })
+    view.rerender(<SessionList insights={insight('working')} {...props} />)
+    expect(headings()).toEqual(['Nothing needs you', 'Working 1', 'Recent 1'])
+    fireEvent.mouseMove(nav, { clientX: 24, clientY: 60 })
+    view.rerender(<SessionList insights={insight('waiting')} {...props} />)
+    expect(headings()).toEqual(['Needs you 1', 'Working 0', 'Recent 1'])
+    expect(within(screen.getByRole('group', { name: 'Working 0' })).getByRole('button', { name: /^b → Needs you/ })).toBeInTheDocument()
   })
 
   it('does not hold while focus is on a section toggle, only on a row', () => {

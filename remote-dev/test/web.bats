@@ -109,6 +109,29 @@ EOF
   grep -Fxq "DEVBOX_WEB_STATE=$real_state" "$CALLS"
 }
 
+# Args: path whose permission bits to print
+mode_of() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+
+@test "web: the state dir and the server log are private to you" {
+  chmod 755 "$DEVBOX_WEB_STATE"
+  : >"$DEVBOX_WEB_STATE/server.log"
+  chmod 644 "$DEVBOX_WEB_STATE/server.log"
+  run "$DEVBOX" web --no-open
+  [ "$status" -eq 0 ]
+  [ "$(mode_of "$DEVBOX_WEB_STATE")" = 700 ]
+  [ "$(mode_of "$DEVBOX_WEB_STATE/server.log")" = 600 ]
+}
+
+@test "web: a state dir it creates is private to you" {
+  DEVBOX_WEB_STATE="$BATS_TEST_TMPDIR/fresh/webstate"
+  run "$DEVBOX" web --no-open
+  [ "$status" -eq 0 ]
+  [ "$(mode_of "$DEVBOX_WEB_STATE")" = 700 ]
+  [ "$(mode_of "$DEVBOX_WEB_STATE/server.log")" = 600 ]
+}
+
 @test "web: --no-open suppresses the browser" {
   run "$DEVBOX" web --no-open
   [ "$status" -eq 0 ]
@@ -166,6 +189,31 @@ EOF
   [ "$status" -eq 0 ]
   ! kill -0 "$pid" 2>/dev/null
   [ ! -f "$DEVBOX_WEB_STATE/state.json" ]
+}
+
+@test "web: stop deletes the kept token, so a link from before stops working" {
+  run "$DEVBOX" web --no-open
+  printf '{"token":"%064d","minted":1}' 0 >"$DEVBOX_WEB_STATE/token.json"
+  run "$DEVBOX" web stop
+  [ "$status" -eq 0 ]
+  [ ! -e "$DEVBOX_WEB_STATE/token.json" ]
+}
+
+@test "web: stop with no server running still deletes the kept token" {
+  printf '{"token":"%064d","minted":1}' 0 >"$DEVBOX_WEB_STATE/token.json"
+  run "$DEVBOX" web stop
+  [ "$status" -eq 0 ]
+  [ ! -e "$DEVBOX_WEB_STATE/token.json" ]
+}
+
+@test "web: a rebuild restart keeps the kept token, so open tabs keep working" {
+  run "$DEVBOX" web --no-open
+  printf '{"token":"%064d","minted":1}' 0 >"$DEVBOX_WEB_STATE/token.json"
+  sleep 1
+  touch "$TREE/web/src/changed.ts"
+  run "$DEVBOX" web --no-open
+  [ "$status" -eq 0 ]
+  [ -f "$DEVBOX_WEB_STATE/token.json" ]
 }
 
 @test "web: stop refuses to kill a recycled pid without the marker" {

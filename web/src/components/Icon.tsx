@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import type { AgentInsight, Session } from '../shared/types'
 import { asksYou, heardAt, QUIET_AFTER } from '../insights'
 
@@ -54,17 +54,9 @@ export function Gradient({ id }: { id: string }) {
 }
 
 export function StateIcon({ tone }: { tone: Tone }) {
-  const grad = useId()
   return (
     <svg className="state-icon" data-tone={tone} viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-      {tone === 'fresh' ? (
-        <>
-          <Gradient id={grad} />
-          <circle cx="8" cy="8" r="4" fill={`url(#${grad}) currentColor`} />
-        </>
-      ) : (
-        GLYPHS[tone]
-      )}
+      {tone === 'fresh' ? <circle cx="8" cy="8" r="4" fill="currentColor" /> : GLYPHS[tone]}
     </svg>
   )
 }
@@ -87,6 +79,7 @@ const PATHS = {
   copy: ['M9 9.5A1.5 1.5 0 0 1 10.5 8h8A1.5 1.5 0 0 1 20 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 9 18.5z', 'M15.5 5.5V5A1.5 1.5 0 0 0 14 3.5H5.5A1.5 1.5 0 0 0 4 5v8.5A1.5 1.5 0 0 0 5.5 15H6'],
   link: ['M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1', 'M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1'],
   quote: ['M5 5.5v13', 'M9.5 7.5h10', 'M9.5 12h10', 'M9.5 16.5h6'],
+  archive: ['M4 5.5h16v4H4z', 'M5.5 9.5V18A1.5 1.5 0 0 0 7 19.5h10a1.5 1.5 0 0 0 1.5-1.5V9.5', 'M10 13h4'],
   download: ['M12 4v11', 'M7.5 10.5 12 15l4.5-4.5', 'M5 19.5h14'],
   open: ['M14 4.5h5.5V10', 'M19.5 4.5l-8 8', 'M17.5 14v4a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 18V8A1.5 1.5 0 0 1 6 6.5h4'],
   side: ['M5.5 4.5h13A2.5 2.5 0 0 1 21 7v10a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17V7a2.5 2.5 0 0 1 2.5-2.5z', 'M14 4.5v15'],

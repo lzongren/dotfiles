@@ -1,4 +1,4 @@
-import { useEffect, useId, useReducer, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { AgentInsight, Artifact, Session } from '../shared/types'
 import {
   artifactName,
@@ -9,16 +9,17 @@ import {
   laneOf,
   ledger,
   modelName,
+  outcomeOf,
   plain,
   projectOf,
   rankArtifacts,
   shownArtifacts,
-  sinceOf,
   type Lane,
 } from '../insights'
 import { mmr, rarity, sharedRarest, similarity, topicsOf, words } from '../topics'
+import { useHold } from '../hold'
 import { ago } from '../time'
-import { headline, Name } from './SessionList'
+import { headline, LANE_NAMES, Name, verbOf } from './SessionList'
 import { FileList, FilePreview, type FileRef } from './FilePreview'
 import { Icon, StateIcon, toneOf, type Tone } from './Icon'
 
@@ -41,13 +42,13 @@ interface Shelf {
 }
 const SECTIONS: Array<{ kind: Exclude<Kind, 'parked'>; title: string; empty: string }> = [
   { kind: 'needs', title: 'Needs you', empty: 'Nothing needs you.' },
-  { kind: 'working', title: 'Working', empty: 'No agent is mid-turn.' },
+  { kind: 'working', title: 'Working', empty: 'No agent is working right now.' },
   { kind: 'new', title: 'New since you looked', empty: '' },
   { kind: 'recent', title: 'Recent, by topic', empty: '' },
 ]
 const KINDS: Kind[] = [...SECTIONS.map((s) => s.kind), 'parked']
+const KIND_OF: Record<Lane, Kind> = { blocked: 'needs', working: 'working', ready: 'new', recent: 'recent', parked: 'parked' }
 const byChange = (dir: 1 | -1) => (a: Row, b: Row) => dir * (changeMark(a.session, a.insight) - changeMark(b.session, b.insight))
-const byActivity = (a: Row, b: Row) => b.session.activityEpoch - a.session.activityEpoch
 const shelfId = (s: Shelf) => `${s.kind}:${s.key}`
 
 function statusOf(row: Row, now: number): { tone: Tone; label: string; line: string } {
@@ -96,14 +97,14 @@ function layout(rows: Row[]): { shelves: Shelf[]; related: Map<string, string[]>
     (a, b) => Math.max(kin(tok(a).tagged, tok(b).tagged), similarity(tok(a).titled, tok(b).titled, weight)),
   )
   const shelves = (kind: Kind, lane: Lane) =>
-    topicsOf(pick(lane, byActivity), (r) => tok(r).name, corpus, 'Ungrouped').map((t) => ({
+    topicsOf(pick(lane, byChange(-1)), (r) => tok(r).name, corpus, 'Ungrouped').map((t) => ({
       kind,
       key: t.key,
       label: t.label,
       names: names(t.items),
     }))
   const related = new Map<string, string[]>()
-  for (const t of topicsOf([...rows].sort(byActivity), (r) => tok(r).name, corpus)) {
+  for (const t of topicsOf([...rows].sort(byChange(-1)), (r) => tok(r).name, corpus)) {
     if (t.key) for (const r of t.items) related.set(r.session.name, names(t.items.filter((o) => o !== r)).slice(0, RELATED))
   }
   return {
@@ -139,6 +140,7 @@ function Card({
   tabbable,
   usual,
   dense,
+  moved,
   onSelect,
   onOpen,
   onSeen,
@@ -149,6 +151,7 @@ function Card({
   tabbable: boolean
   usual: string
   dense: boolean
+  moved?: Lane
   onSelect: () => void
   onOpen: () => void
   onSeen: () => void
@@ -169,8 +172,21 @@ function Card({
       </span>
     </>
   )
-  const age = <span className="card-age">{ago(now, sinceOf(row.session, row.insight, row.lane))}</span>
+  const age = <span className="card-age">{ago(now, changeMark(row.session, row.insight))}</span>
+  const verb = verbOf(status.tone, insight)
   const hidden = <span id={`${id}-state`} className="visually-hidden">{status.label}</span>
+  const going = moved ? (
+    <span id={`${id}-moved`} className="card-moved">
+      → {LANE_NAMES[moved]}
+    </span>
+  ) : null
+  const outcome = outcomeOf(insight, row.lane)
+  const ended = outcome ? (
+    <span id={`${id}-outcome`} className="card-outcome" data-outcome={outcome === 'stopped' ? 'stopped' : 'pr'}>
+      {outcome}
+    </span>
+  ) : null
+  const also = `${moved ? ` ${id}-moved` : ''}${outcome ? ` ${id}-outcome` : ''}`
   if (dense) {
     return (
       <li className="tile" data-tone={status.tone}>
@@ -179,15 +195,17 @@ function Card({
           className="card card-row"
           data-session={session.name}
           aria-pressed={selected}
-          aria-labelledby={`${id}-name`}
+          aria-labelledby={`${id}-name${also}`}
           aria-describedby={`${id}-state ${id}-line`}
           tabIndex={tabbable ? 0 : -1}
           onClick={onSelect}
         >
           {head}
+          {going}
           <span id={`${id}-line`} className="card-line">
             {title || plain(insight?.summary ?? '')}
           </span>
+          {ended}
           {age}
           {hidden}
         </button>
@@ -202,14 +220,25 @@ function Card({
         className="card"
         data-session={session.name}
         aria-pressed={selected}
-        aria-labelledby={title ? `${id}-title` : `${id}-name`}
+        aria-labelledby={`${title ? `${id}-title` : `${id}-name`}${also}`}
         aria-describedby={insight?.summary ? `${id}-state ${id}-summary` : `${id}-state`}
         tabIndex={tabbable ? 0 : -1}
         onClick={onSelect}
       >
         <span className="card-head">
           {head}
-          {age}
+          {going}
+          {ended}
+          {verb ? (
+            <span className="session-chip">
+              <span className="session-verb" aria-hidden="true">
+                {verb}
+              </span>
+              {age}
+            </span>
+          ) : (
+            age
+          )}
         </span>
         {status.line ? (
           <span id={`${id}-state`} className="card-status">
@@ -308,6 +337,7 @@ function Detail({
   related,
   onOpen,
   onSeen,
+  onArchive,
   onPick,
   onRelated,
 }: {
@@ -316,6 +346,7 @@ function Detail({
   related: Row[]
   onOpen: () => void
   onSeen: () => void
+  onArchive?: () => void
   onPick: (file: FileRef) => void
   onRelated: (name: string) => void
 }) {
@@ -344,6 +375,20 @@ function Detail({
             Open terminal
             <kbd aria-hidden="true">↵</kbd>
           </button>
+          {onArchive ? (
+            <button
+              type="button"
+              title="Archive (#)"
+              aria-label={`Archive ${session.name}`}
+              onClick={(event) => {
+                if (event.detail <= 1) onArchive()
+              }}
+            >
+              <Icon name="archive" />
+              Archive
+              <kbd aria-hidden="true">#</kbd>
+            </button>
+          ) : null}
           {row.fresh ? (
             <button type="button" onClick={onSeen}>
               <Icon name="eye" />
@@ -415,7 +460,7 @@ function Detail({
                   <span className="card-name">
                     <Name name={r.session.name} />
                   </span>
-                  <span className="card-age">{ago(now, r.session.activityEpoch)}</span>
+                  <span className="card-age">{ago(now, changeMark(r.session, r.insight))}</span>
                 </button>
               </li>
             ))}
@@ -428,6 +473,10 @@ function Detail({
       </p>
     </article>
   )
+}
+
+function noticeText(notice: { name: string; archived: boolean }): string {
+  return notice.archived ? `Archived ${notice.name}. Restore it with Undo here or from Archived in the sidebar.` : `Restored ${notice.name}.`
 }
 
 export function ignoredTarget(target: EventTarget | null): boolean {
@@ -445,6 +494,8 @@ export function Overview({
   visible = true,
   onOpen,
   onSeen,
+  onArchive,
+  onRestore,
   onDock,
 }: {
   sessions: Session[]
@@ -454,6 +505,8 @@ export function Overview({
   visible?: boolean
   onOpen: (name: string) => void
   onSeen: (names: string[]) => void
+  onArchive?: (name: string) => void
+  onRestore?: (name: string) => void
   onDock?: (file: FileRef) => void
 }) {
   const id = useId()
@@ -461,12 +514,14 @@ export function Overview({
   const [parkedOpen, setParkedOpen] = useState(false)
   const [opened, setOpened] = useState<Set<string>>(() => new Set())
   const [preview, setPreview] = useState<FileRef | null>(null)
-  const [, rerender] = useReducer((n: number) => n + 1, 0)
+  const [notice, setNotice] = useState<{ name: string; archived: boolean; gone: boolean; selected: string | null } | null>(null)
+  const pin = useHold()
   const lanesRef = useRef<HTMLDivElement | null>(null)
   const detailRef = useRef<HTMLElement | null>(null)
-  const pointerInside = useRef(false)
   const held = useRef<Shelf[] | null>(null)
   const refocus = useRef<string | null>(null)
+  const undoRef = useRef<HTMLButtonElement | null>(null)
+  const focusUndo = useRef(false)
   const keys = useRef<(event: KeyboardEvent) => void>(() => undefined)
 
   const rows = new Map<string, Row>(
@@ -480,14 +535,16 @@ export function Overview({
     }),
   )
   const { shelves: live, related } = layout([...rows.values()])
-  const holding = pointerInside.current || (lanesRef.current?.contains(document.activeElement) ?? false)
+  const holding = pin.holding(lanesRef.current?.contains(document.activeElement) ?? false)
   const placed = holding && held.current ? hold(held.current, live) : live
   if (!holding) held.current = live
   const shown = placed
     .filter((s) => s.kind !== 'parked' || parkedOpen)
     .map((s) => ({ ...s, rows: s.names.map((n) => rows.get(n)).filter((r): r is Row => r !== undefined) }))
   const of = (kind: Kind) => shown.filter((s) => s.kind === kind)
-  const count = (kind: Kind) => placed.filter((s) => s.kind === kind).reduce((n, s) => n + s.names.length, 0)
+  const sum = (list: Shelf[], kind: Kind) => list.filter((s) => s.kind === kind).reduce((n, s) => n + s.names.length, 0)
+  const count = (kind: Kind) => sum(live, kind)
+  const shows = (kind: Kind) => count(kind) > 0 || sum(placed, kind) > 0
   const order = shown.flatMap((s) => s.rows.map((r) => r.session.name))
   const current = selected === null ? null : (rows.get(selected) ?? null)
   const tabStop = current && order.includes(current.session.name) ? current.session.name : order[0]
@@ -501,7 +558,33 @@ export function Overview({
     card?.focus({ preventScroll: true })
     card?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }
+  const archive = (name: string, fromKey: boolean) => {
+    if (!onArchive) return
+    const index = order.indexOf(name)
+    onArchive(name)
+    setNotice({ name, archived: true, gone: false, selected })
+    setSelected(null)
+    if (fromKey) refocus.current = index < 0 ? null : (order[index + 1] ?? order[index - 1] ?? null)
+    focusUndo.current = !fromKey
+  }
+  const undo = () => {
+    if (!notice || !onRestore) return
+    onRestore(notice.name)
+    setNotice({ ...notice, archived: false })
+    refocus.current = notice.name
+    setSelected(notice.selected)
+  }
+  const listed = notice !== null && rows.has(notice.name)
   useEffect(() => {
+    if (!notice?.archived) return
+    if (!listed && !notice.gone) setNotice({ ...notice, gone: true })
+    else if (listed && notice.gone) setNotice(null)
+  }, [notice, listed])
+  useEffect(() => {
+    if (focusUndo.current) {
+      focusUndo.current = false
+      undoRef.current?.focus()
+    }
     if (refocus.current === null) return
     const name = refocus.current
     refocus.current = null
@@ -520,7 +603,7 @@ export function Overview({
   }, [visible, currentName, currentFresh, onSeen])
 
   keys.current = (event: KeyboardEvent) => {
-    if (!visible || event.metaKey || event.ctrlKey || event.altKey || ignoredTarget(event.target)) return
+    if (!visible || event.metaKey || event.ctrlKey || (event.altKey && event.key !== '#') || ignoredTarget(event.target)) return
     const focused = event.target instanceof Element ? event.target.closest<HTMLElement>('.card') : null
     const onCard = focused !== null
     const from = focused?.dataset.session ?? selected
@@ -542,6 +625,9 @@ export function Overview({
     } else if (event.key === 'e' && target) {
       refocus.current = target.session.name
       onSeen([target.session.name])
+    } else if (event.key === '#' && !event.repeat && target && onArchive) {
+      if (!onCard && event.target !== document.body && !(event.target instanceof Node && detailRef.current?.contains(event.target))) return
+      archive(target.session.name, true)
     } else {
       return
     }
@@ -557,7 +643,7 @@ export function Overview({
   const tally = new Map<string, number>()
   for (const m of models) tally.set(m, (tally.get(m) ?? 0) + 1)
   const usual = [...tally].sort((a, b) => b[1] - a[1])[0]?.[0] ?? ''
-  const card = (row: Row, dense = false) => (
+  const card = (row: Row, kind: Kind, dense = false) => (
     <Card
       key={row.session.name}
       row={row}
@@ -566,6 +652,7 @@ export function Overview({
       tabbable={row.session.name === tabStop}
       usual={usual}
       dense={dense}
+      moved={KIND_OF[row.lane] === kind ? undefined : row.lane}
       onSelect={() => setSelected(row.session.name)}
       onOpen={() => onOpen(row.session.name)}
       onSeen={() => onSeen([row.session.name])}
@@ -601,7 +688,7 @@ export function Overview({
             ) : null}
           </div>
           <ul className={dense ? 'rows' : all ? 'cards' : 'cards shelf'} aria-labelledby={heading}>
-            {s.rows.map((r) => card(r, dense))}
+            {s.rows.map((r) => card(r, kind, dense))}
           </ul>
         </div>
       )
@@ -619,19 +706,13 @@ export function Overview({
       <div
         ref={lanesRef}
         className="lanes"
-        onMouseEnter={() => {
-          pointerInside.current = true
-        }}
-        onMouseLeave={() => {
-          pointerInside.current = false
-          rerender()
-        }}
+        {...pin.events}
         onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) rerender()
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) pin.rerender()
         }}
       >
         {SECTIONS.map(({ kind, title, empty }) =>
-          (kind === 'recent' || kind === 'new') && count(kind) === 0 ? null : (
+          (kind === 'recent' || kind === 'new') && !shows(kind) ? null : (
             <section key={kind} className={`lane lane-${kind}`} aria-labelledby={`lane-${kind}`}>
               <div className="lane-head">
                 <h2 id={`lane-${kind}`} className="lane-title">
@@ -644,17 +725,17 @@ export function Overview({
                   </button>
                 ) : null}
               </div>
-              {count(kind) === 0 ? (
+              {!shows(kind) ? (
                 <p className="lane-empty">
                   {empty}
                   {kind === 'needs' && working > 0 ? ` ${working} agent${working === 1 ? '' : 's'} working.` : ''}
                 </p>
               ) : null}
-              {kind === 'recent' ? shelf('recent') : <ul className="cards">{of(kind).flatMap((s) => s.rows).map((r) => card(r))}</ul>}
+              {kind === 'recent' ? shelf('recent') : <ul className="cards">{of(kind).flatMap((s) => s.rows).map((r) => card(r, kind))}</ul>}
             </section>
           ),
         )}
-        {count('parked') > 0 ? (
+        {shows('parked') ? (
           <section className="lane lane-parked" aria-labelledby="lane-parked">
             <details open={parkedOpen} onToggle={(e) => setParkedOpen(e.currentTarget.open)}>
               <summary className="parked-toggle">
@@ -675,6 +756,7 @@ export function Overview({
             now={now}
             onOpen={() => onOpen(current.session.name)}
             onSeen={() => onSeen([current.session.name])}
+            onArchive={onArchive ? () => archive(current.session.name, false) : undefined}
             onPick={setPreview}
             related={(related.get(current.session.name) ?? []).flatMap((n) => rows.get(n) ?? [])}
             onRelated={(name) => {
@@ -685,6 +767,14 @@ export function Overview({
           />
         ) : (
           <div className="detail-body">
+            {notice?.archived && onRestore ? (
+              <p className="archive-note">
+                <span>{noticeText(notice)}</span>
+                <button type="button" className="lane-action" ref={undoRef} aria-label={`Undo archive ${notice.name}`} onClick={undo}>
+                  Undo
+                </button>
+              </p>
+            ) : null}
             <h2 className="detail-title">Latest artifacts</h2>
             {selected !== null ? <p className="lane-empty">{selected} has ended.</p> : null}
             {artifacts.length > 0 ? (
@@ -707,11 +797,16 @@ export function Overview({
               <span className="keys">
                 <kbd>←</kbd>/<kbd>→</kbd>
               </span>{' '}
-              move, <kbd>Enter</kbd> opens, <kbd>e</kbd> marks seen.
+              move, <kbd>Enter</kbd> opens, <kbd>e</kbd> marks seen, <kbd>#</kbd> archives.
             </p>
           </div>
         )}
       </aside>
+      {onArchive ? (
+        <p className="visually-hidden" role="status">
+          {notice ? noticeText(notice) : ''}
+        </p>
+      ) : null}
       {preview ? (
         <FilePreview
           key={`${preview.session}${preview.path}`}
