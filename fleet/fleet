@@ -798,7 +798,7 @@ def run_row(row: fl.Row, stem: str, settings: str, taken: Dict[str, str], used: 
     try:
         if row["kind"] == "send":
             for keys in (["-l", text], ["Enter"]):
-                argv = [tmux(), "send-keys", "-t", "=" + name] + keys
+                argv = [tmux(), "send-keys", "-t", "=" + name + ":"] + keys
                 subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, timeout=TMUX_TIMEOUT)
             return
         results = fl.fleet_dir() / "results" / row["id"]
@@ -808,7 +808,11 @@ def run_row(row: fl.Row, stem: str, settings: str, taken: Dict[str, str], used: 
         env["FLEET_RESULTS"] = str(results)
         start_shade(name, folder, row["id"], env, settings, text)
     except (OSError, subprocess.SubprocessError) as exc:
-        runner_row(row, "gone", "dispatch refused: tmux: {}".format(exc))
+        if row["kind"] == "send":
+            reason = exc if isinstance(exc, OSError) else type(exc).__name__
+            print("fleet: send {} failed: tmux: {}".format(row["id"], reason), file=sys.stderr)
+        else:
+            runner_row(row, "gone", "dispatch refused: tmux: {}".format(exc))
         return
     runner_row(row, "busy", "dispatched from {}".format(stem), "tmux:" + name, folder)
 
@@ -835,7 +839,8 @@ def cmd_run_dispatches(args: argparse.Namespace) -> int:
 def link_target(link: str) -> str:
     for prefix in ("tmux:", "devbox "):
         if link.startswith(prefix):
-            return "=" + link.split(prefix, 1)[1]
+            name = link.split(prefix, 1)[1]
+            return "=" + name + ("" if ":" in name else ":")
     return ""
 
 
@@ -854,8 +859,9 @@ def send_remote(row: fl.Row, text: str, role: str) -> int:
         sys.exit("fleet: a familiar sends only to workers in its own project")
     send: fl.Row = {"v": 1, "id": str(uuid.uuid4()), "kind": "send", "to": row["host"]}
     send.update({"from": fl.host(), "session": row["id"], "text": text, "at": fl.now()})
-    if len(fl.encode(send)) >= fl.MAX_LINE:
-        sys.exit("fleet: text is too long to send to another host")
+    size = len((json.dumps(send, ensure_ascii=False) + "\n").encode())
+    if size >= fl.MAX_LINE:
+        sys.exit("fleet: send row is {} bytes, must be under {}".format(size, fl.MAX_LINE))
     fl.append(fl.dispatch_path(), send)
     return 0
 

@@ -37,6 +37,11 @@ with open(os.environ["STUB_LOG"], "a") as fh:
 cmd = sys.argv[1]
 if cmd == os.environ.get("STUB_HANG"):
     time.sleep(30)
+if cmd == os.environ.get("STUB_FAIL"):
+    sys.exit(1)
+if cmd in ("send-keys", "paste-buffer") and ":" not in sys.argv[sys.argv.index("-t") + 1]:
+    # Real tmux: "=name" is no pane ("can't find pane"); "=name:" is its current window.
+    sys.exit("can't find pane")
 if cmd == "show":
     print(os.environ.get("STUB_CC", ""))
 elif cmd == "display":
@@ -615,11 +620,18 @@ class CommandTest(FleetCase):
 
     def test_send_types_text_then_enter(self) -> None:
         fl.append(fl.outbox_path(), {"id": "r", "state": "ask", "link": "tmux:work:2"})
+        fl.append(fl.outbox_path(), {"id": "w1", "state": "busy", "link": "tmux:w1"})
         fl.append(fl.outbox_path(), {"id": "nolink", "state": "ask", "link": ""})
         self.assertEqual(self.fleet("send", "--row", "r", "--text", "yes").returncode, 0)
+        self.assertEqual(self.fleet("send", "--row", "w1", "--text", "go").returncode, 0)
         self.assertEqual(
             self.tmux_calls(),
-            [["send-keys", "-t", "=work:2", "-l", "yes"], ["send-keys", "-t", "=work:2", "Enter"]],
+            [
+                ["send-keys", "-t", "=work:2", "-l", "yes"],
+                ["send-keys", "-t", "=work:2", "Enter"],
+                ["send-keys", "-t", "=w1:", "-l", "go"],
+                ["send-keys", "-t", "=w1:", "Enter"],
+            ],
         )
         self.assertEqual(self.fleet("send", "--row", "nolink", "--text", "x").returncode, 1)
 
@@ -1837,12 +1849,36 @@ class HostTest(FleetCase):
         self.assertEqual(run.returncode, 0)
         typed = [c for c in self.tmux_calls() if c[0] == "send-keys"]
         self.assertEqual(
-            typed, [["send-keys", "-t", "=w1", "-l", "/exit"], ["send-keys", "-t", "=w1", "Enter"]]
+            typed,
+            [["send-keys", "-t", "=w1:", "-l", "/exit"], ["send-keys", "-t", "=w1:", "Enter"]],
         )
         refused = list(fl.read(self.box / "hosta.jsonl"))[-1]["id"]
         self.assertIn(refused, self.taken())
         self.assertNotIn(refused, self.mac_rows())
         self.assertIn("send {} refused".format(refused), run.stderr)
+
+    def test_a_remote_send_too_long_for_one_row_is_refused_not_cut(self) -> None:
+        row = self.put()
+        self.assertEqual(self.runner().returncode, 0)
+        sends = self.box / "hosta.jsonl"
+        before = len(list(fl.read(sends)))
+        done = self.fleet("send", "--row", row["id"], "--text", "x" * (fl.MAX_LINE - 100))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("must be under {}".format(fl.MAX_LINE), done.stderr)
+        self.assertEqual(len(list(fl.read(sends))), before)
+
+    def test_a_failed_remote_send_writes_no_worker_row(self) -> None:
+        row = self.put()
+        self.assertEqual(self.runner().returncode, 0)
+        self.ok("send", "--row", row["id"], "--text", "/exit")
+        send = list(fl.read(self.box / "hosta.jsonl"))[-1]["id"]
+        run = self.runner(STUB_HAVE="=w1", STUB_FAIL="send-keys")
+        self.assertEqual(run.returncode, 0)
+        self.assertIn("send {} failed: tmux: CalledProcessError".format(send), run.stderr)
+        self.assertNotIn("/exit", run.stderr)
+        self.assertIn(send, self.taken())
+        self.assertNotIn(send, self.mac_rows())
+        self.assertEqual(self.mac_rows()[row["id"]]["state"], "busy")
 
     def test_runner_heartbeat_and_tmux_timeout(self) -> None:
         self.assertEqual(self.runner().returncode, 0)
