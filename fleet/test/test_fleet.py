@@ -825,13 +825,17 @@ class ProjectTest(FleetCase):
         rec = self.project()
         self.assertEqual((rec["phase"], rec["owner"], rec["title"]), ("review", "plead:ana", "A"))
         step = ["project", "step", "--project", "proj:a", "--id", "s1"]
-        self.ok(*step, "--title", "Fix", "--kind", "review-fix", "--session", "sid-1")
+        sid = str(uuid.uuid4())
+        self.ok(*step, "--title", "Fix", "--kind", "review-fix", "--session", sid)
         self.ok(*step, "--need", "on it")
         got = self.project()["steps"][0]
-        self.assertEqual(
-            (got["kind"], got["session"], got["need"]), ("review-fix", "sid-1", "on it")
-        )
+        self.assertEqual((got["kind"], got["session"], got["need"]), ("review-fix", sid, "on it"))
         self.assertEqual(self.fleet(*step, "--kind", "later").returncode, 2)
+        for wrong in ("meadowsweet", sid.upper(), sid[:-1]):
+            with self.subTest(session=wrong):
+                self.assertEqual(self.fleet(*step, "--session", wrong).returncode, 2)
+        self.ok(*step, "--session", "")
+        self.assertEqual(self.project()["steps"][0]["session"], "")
 
     def test_link_upserts_by_url(self) -> None:
         link = ["project", "link", "--project", "proj:a", "--url"]
@@ -1112,16 +1116,17 @@ class ProjectTest(FleetCase):
 
     def test_a_busy_step_needs_a_crew_session_not_the_lead(self) -> None:
         self.ok("project", "set", "--id", "proj:a", "--title", "A")
-        fl.append(fl.outbox_path(), {"id": "lead-sid", "role": "lead"})
-        fl.append(fl.outbox_path(), {"id": "w-sid", "role": "worker", "project": "proj:a"})
+        lead_sid, w_sid = str(uuid.uuid4()), str(uuid.uuid4())
+        fl.append(fl.outbox_path(), {"id": lead_sid, "role": "lead"})
+        fl.append(fl.outbox_path(), {"id": w_sid, "role": "worker", "project": "proj:a"})
         step = ["project", "step", "--project", "proj:a", "--id", "s1", "--title", "Watch"]
         lead = {"FLEET_ROLE": "lead"}
-        for extra in ([], ["--session", "lead-sid"]):
+        for extra in ([], ["--session", lead_sid]):
             got = self.fleet(*step, "--state", "busy", *extra, env=lead)
             self.assertNotEqual(got.returncode, 0, extra)
             self.assertIn("needs a crew session", got.stderr)
         self.assertEqual(self.fleet(*step, "--state", "todo", env=lead).returncode, 0)
-        got = self.fleet(*step, "--state", "busy", "--session", "w-sid", env=lead)
+        got = self.fleet(*step, "--state", "busy", "--session", w_sid, env=lead)
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertEqual(self.fleet(*step, "--state", "busy").returncode, 0)
         wait = ["project", "step", "--project", "proj:a", "--id", "w1", "--title", "Wait: x"]
@@ -1607,7 +1612,41 @@ class HostTest(FleetCase):
             fl, "append", append
         ), mock.patch.object(fl, "update", update), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(argv), 0)
-        self.assertEqual(order, [".txt", "inbox", "projects", "dispatch"])
+        self.assertEqual(order, ["projects", ".txt", "inbox", "dispatch"])
+
+    def test_a_refused_step_update_leaves_no_prompt_or_dispatched_item(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        cli = load_script("fleet_cli", "fleet")
+        rec: fl.Row = {"v": 1, "id": "proj:a", "note": "", "steps": [], "at": fl.now()}
+        rec["steps"].append({"id": "s1", "title": "", "state": "todo", "session": ""})
+        rec["steps"][0]["title"] = "t" * (fl.MAX_LINE - 50 - cli.size(rec))
+        fl.append(fl.projects_path(), rec)
+        self.beat("mac-1")
+        done = self.fleet(*self.dispatch_args("--host", "mac-1", "--name", "w1"))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("does not fit in one line", done.stderr)
+        self.assertFalse(self.box.exists())
+        self.assertEqual(json.loads(self.fleet("inbox", "--json").stdout), [])
+
+    def test_step_session_of_a_remote_dispatch_is_not_overwritten(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        self.beat("mac-1")
+        sid = self.ok(*self.dispatch_args("--host", "mac-1", "--name", "w1")).strip()
+        step = ["project", "step", "--project", "proj:a", "--id", "s1"]
+        other = str(uuid.uuid4())
+        done = self.fleet(*step, "--state", "busy", "--session", other)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("busy on dispatch {} to mac-1".format(sid), done.stderr)
+        self.ok(*step, "--session", sid, "--need", "on it")
+        self.assertEqual(fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]["session"], sid)
+        self.ok(*step, "--state", "todo", "--session", "")
+        self.assertEqual(fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]["session"], "")
+        self.ok(*step, "--state", "busy", "--session", other)
+        local = self.ok(*self.dispatch_args("--settings", str(self.settings))).strip()
+        got = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
+        self.assertEqual((got["session"], got["host"]), (local, "hosta"))
+        self.ok(*step, "--session", other)
 
     def test_folder_under_home_is_stored_from_home(self) -> None:
         real = self.root / "realhome"
@@ -1779,27 +1818,43 @@ class HostTest(FleetCase):
             )
             self.assertFalse(re.search(r"dangerous|bypass|skip-permissions", " ".join(argv)))
 
+    def waits(self, row: fl.Row) -> List[str]:
+        outbox = fl.fleet_dir() / "outbox" / "mac-1.jsonl"
+        return [r["need"] for r in fl.read(outbox) if r["id"] == row["id"] and r["state"] == "wait"]
+
     def test_a_row_waits_for_its_text_file(self) -> None:
         row = self.put(txt=False)
+        bad = self.put(name="w2")
+        fl.write_file(self.box / "hosta" / "{}.txt".format(bad["id"]), b"other text")
         txt = self.box / "hosta" / "{}.txt".format(row["id"])
         self.assertEqual(self.runner().returncode, 0)
         fl.write_file(txt, b"other text")
         self.assertEqual(self.runner().returncode, 0)
-        self.assertEqual((self.starts(), self.taken(), self.mac_rows()), ([], [], {}))
+        self.assertEqual((self.starts(), self.taken()), ([], []))
+        missing = "dispatch waits: prompt file {}.txt is missing".format(row["id"])
+        sha = "dispatch waits: prompt file sha256 does not match the row"
+        self.assertEqual((self.waits(row), self.waits(bad)), ([missing, sha], [sha]))
         fl.write_file(txt, b"do x")
         self.assertEqual(self.runner().returncode, 0)
         self.assertEqual(self.runner().returncode, 0)
         self.assertEqual((len(self.starts()), self.taken()), (1, [row["id"]]))
+        self.assertEqual(self.mac_rows()[row["id"]]["state"], "busy")
 
     def test_a_row_waits_for_its_busy_step(self) -> None:
         path = fl.fleet_dir() / "projects" / "hosta.jsonl"
         step = {"id": "s1", "state": "todo", "session": ""}
         fl.append(path, {"id": "proj:a", "steps": [step]})
         row = self.put(project="proj:a", step="s1")
+        gone = self.put(name="w2", project="proj:b")
+        meadow = dict(step, state="busy", session="meadowsweet")
+        fl.append(path, {"id": "proj:a", "steps": [meadow]})
         self.assertEqual(self.runner().returncode, 0)
         fl.append(path, {"id": "proj:a", "steps": [dict(step, state="busy", session="other")]})
         self.assertEqual(self.runner().returncode, 0)
         self.assertEqual((self.starts(), self.taken()), ([], []))
+        why = "dispatch waits: step s1 session is {}, not this dispatch"
+        self.assertEqual(self.waits(row), [why.format("meadowsweet"), why.format("other")])
+        self.assertEqual(self.waits(gone), ["dispatch waits: project proj:b is not in hosta.jsonl"])
         fl.append(path, {"id": "proj:a", "steps": [dict(step, state="busy", session=row["id"])]})
         self.assertEqual(self.runner().returncode, 0)
         self.assertEqual(self.runner().returncode, 0)
