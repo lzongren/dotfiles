@@ -195,8 +195,10 @@ fleet run-dispatches --settings ~/worker-settings.json   # what the runner job r
 `--host mac` is the one host whose runner reports `darwin` (fresh runners first); a host id works
 too. Dispatch exits 1 when that host's runner has not written `hosts/<id>.json` in 10 minutes. It
 needs `--name` and refuses `--resume` and `--role plead`. A folder under `$HOME` is stored as
-`~/<path>` and the runner expands it with its own home. The order of writes is the prompt, then
-the busy step (`host` is set on it), then the row.
+`~/<path>` and the runner expands it with its own home. The order of writes is the busy step
+(`host` is set on it), then the prompt, then the row. `project step --session` takes a session
+UUID (or `''`) and refuses to change the session of a step busy on another host's dispatch unless
+the same call sets another `--state`.
 
 The runner takes each row to its own host id once. It records the ids in
 `$FLEET_STATE_DIR/dispatch-taken.jsonl` (default `~/.local/state/fleet`, not synced). A row is
@@ -211,7 +213,9 @@ UUID, `from` is not the name of its file, the row is over 1 hour old, the folder
 `FLEET_WORK_DIR` (default `~/fleet-work`) after symlinks or is in `FLEET_DIR`, the name, project
 or step is bad, the tmux session exists, or the prompt is over 10000 bytes. It waits (and tries
 again on the next run) while the prompt file is missing or its sha256 differs, or while the
-dispatcher's project file does not show that step busy with this session. Claude runs a folder's
+dispatcher's project file does not show that step busy with this session. Each time the reason a
+row waits changes, it writes one outbox row `wait`, need `dispatch waits: <why>` (ids and reasons
+in `dispatch-waited.jsonl`). Claude runs a folder's
 `.claude/settings.json` hooks, so a folder in a synced tree would let another host choose code.
 It refuses a `send` row with no live session of its own dispatches, or with bad text, on its
 stderr only: a gone row there would show a worker that never ran. Each tmux call has a 10 s

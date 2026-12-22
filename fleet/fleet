@@ -454,9 +454,23 @@ def crew_busy(project: str, step_id: str, session: Optional[str], kind: Optional
         sys.exit("fleet: a busy step needs a crew session: dispatch a worker or a project lead")
 
 
+def remote_busy(project: str, step_id: str, session: str) -> None:
+    """Exit if `session` would replace the dispatch of a step busy on another host's runner."""
+    proj = fl.fold(fl.read(fl.projects_path())).get(project) or {}
+    step: fl.Row = next((s for s in proj.get("steps") or [] if s.get("id") == step_id), {})
+    on = step.get("host") or fl.host()
+    if step.get("state") == "busy" and on != fl.host() and session != step.get("session"):
+        sys.exit(
+            "fleet: step {} is busy on dispatch {} to {}: its runner starts only that session;"
+            " set another --state too".format(step_id, step.get("session"), on)
+        )
+
+
 def cmd_project_step(args: argparse.Namespace) -> int:
     fields = {k: getattr(args, k) for k in STEP_FIELDS}
     fields = {k: v for k, v in fields.items() if v is not None}
+    if "session" in fields and fields.get("state", "busy") == "busy":
+        remote_busy(args.project, args.id, fields["session"])
     fields.update(proof(args.evidence, args.checked))
     if fields.get("state") == "busy" and agent_env().get("FLEET_ROLE"):
         crew_busy(args.project, args.id, fields.get("session"), fields.get("kind"))
@@ -600,15 +614,16 @@ def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str) -
     sid = str(uuid.uuid4())
     data = text.encode()
     where = home_folder(folder)
-    # The runner checks the .txt and the busy step before it takes the row: the row goes last.
+    # The step goes first, so a refused update leaves no .txt or dispatched item; the runner
+    # checks the .txt and the busy step before it takes the row, so the row goes last.
+    if args.step:
+        fields = {"state": "busy", "session": sid, "folder": where, "name": args.name, "host": to}
+        fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     fl.write_file(fl.dispatch_path().with_suffix("") / (sid + ".txt"), data)
     item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
     item.update(state="dispatched", folder=where, at=fl.now())
     item.setdefault("text", text)
     fl.append(fl.inbox_path(), item)
-    if args.step:
-        fields = {"state": "busy", "session": sid, "folder": where, "name": args.name, "host": to}
-        fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     row: fl.Row = {"v": 1, "id": sid, "kind": "start", "to": to, "from": fl.host()}
     row.update(item=args.item, folder=where, name=args.name, project=args.project or "")
     row.update(step=args.step or "", sha=hashlib.sha256(data).hexdigest(), at=fl.now())
@@ -673,6 +688,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     fl.append(fl.inbox_path(), item)
     if args.step:
         fields = {"state": "busy", "session": sid, "folder": folder, "name": name}
+        fields.update(host=fl.host())
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     print(sid)
     return 0
@@ -724,21 +740,32 @@ def check_start(row: fl.Row) -> None:
         raise ValueError("item is not a string of at most {} chars".format(ITEM_MAX))
 
 
-def start_ready(row: fl.Row, folder: Path) -> Optional[bytes]:
-    """The prompt once its file and the dispatcher's busy step have synced here; else None."""
+class NotReady(Exception):
+    pass
+
+
+def start_ready(row: fl.Row, folder: Path) -> bytes:
+    """The prompt once its file and the dispatcher's busy step have synced here; else NotReady."""
     try:
         data = (folder / "{}.txt".format(row["id"])).read_bytes()
     except OSError:
-        return None
+        raise NotReady("prompt file {}.txt is missing".format(row["id"])) from None
     if hashlib.sha256(data).hexdigest() != row.get("sha"):
-        return None
+        raise NotReady("prompt file sha256 does not match the row")
     if row.get("project"):
         path = fl.fleet_dir() / "projects" / (row["from"] + ".jsonl")
         proj = fl.fold(fl.read(path)).get(row["project"])
-        steps = (proj or {}).get("steps") or []
-        busy = [s for s in steps if s.get("id") == row["step"] and s.get("session") == row["id"]]
-        if proj is None or (row.get("step") and not busy):
-            return None
+        if proj is None:
+            raise NotReady("project {} is not in {}".format(row["project"], path.name))
+        if row.get("step"):
+            steps = proj.get("steps") or []
+            step = next((s for s in steps if s.get("id") == row["step"]), None)
+            if step is None:
+                raise NotReady("step {} is not in {}".format(row["step"], row["project"]))
+            if step.get("session") != row["id"]:
+                why = "step {} session is {}, not this dispatch"
+                seen = one_line(step.get("session"), 80) or "empty"
+                raise NotReady(why.format(row["step"], seen))
     return data
 
 
@@ -750,7 +777,14 @@ def runner_row(row: fl.Row, state: str, need: str, link: str = "", folder: str =
     fl.append(fl.outbox_path(), out)
 
 
-def run_row(row: fl.Row, stem: str, settings: str, taken: Dict[str, str], used: Set[str]) -> None:
+def run_row(
+    row: fl.Row,
+    stem: str,
+    settings: str,
+    taken: Dict[str, str],
+    used: Set[str],
+    waited: Dict[str, str],
+) -> None:
     """Act on one row addressed to this host: start, send, refuse, or leave it for a later run."""
     state = fl.state_dir() / "dispatch-taken.jsonl"
     at = stamp(row.get("at"))
@@ -768,8 +802,6 @@ def run_row(row: fl.Row, stem: str, settings: str, taken: Dict[str, str], used: 
             check_start(row)
             folder = work_folder(row.get("folder"))
             data = start_ready(row, fl.fleet_dir() / "dispatch" / stem)
-            if data is None:
-                return
             text = data.decode("utf-8")
             if len(data) > TEXT_MAX:
                 raise ValueError("prompt is over {} bytes".format(TEXT_MAX))
@@ -783,6 +815,14 @@ def run_row(row: fl.Row, stem: str, settings: str, taken: Dict[str, str], used: 
                 raise ValueError("no session of a dispatch here, or bad text")
         else:
             raise ValueError("unknown kind {!r}".format(row.get("kind")))
+    except NotReady as exc:
+        why = str(exc)
+        if waited.get(row["id"]) != why:
+            runner_row(row, "wait", "dispatch waits: {}".format(why))
+            done = {"id": row["id"], "why": why, "at": fl.now()}
+            fl.append(fl.state_dir() / "dispatch-waited.jsonl", done)
+            waited[row["id"]] = why
+        return
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         taken[row["id"]] = ""
         fl.append(state, {"id": row["id"], "name": "", "at": fl.now()})
@@ -828,11 +868,13 @@ def cmd_run_dispatches(args: argparse.Namespace) -> int:
     state = fl.state_dir() / "dispatch-taken.jsonl"
     with fl.Locked(fl.state_dir() / "runner"):
         taken = {str(r["id"]): str(r.get("name") or "") for r in fl.read(state)}
-        used = set(fl.fold(fl.read(fl.outbox_path())))
+        waits = fl.read(fl.state_dir() / "dispatch-waited.jsonl")
+        waited = {str(r["id"]): str(r.get("why") or "") for r in waits}
+        used = set(fl.fold(fl.read(fl.outbox_path()))) - set(waited)
         for path in sorted((fl.fleet_dir() / "dispatch").glob("*.jsonl")):
             for row in fl.read(path):
                 if row.get("to") == me and row["id"] not in taken:
-                    run_row(row, path.stem, settings, taken, used)
+                    run_row(row, path.stem, settings, taken, used, waited)
     return cmd_reap(args)
 
 
@@ -1281,6 +1323,12 @@ def waiter(text: str) -> str:
     return text
 
 
+def session_id(text: str) -> str:
+    if text and not is_uuid(text):
+        raise ValueError(text)
+    return text
+
+
 def tmux_name(text: str) -> str:
     if not re.match(r"^[^-.:\s][^.:\s]*$", text):
         raise ValueError(text)
@@ -1324,7 +1372,7 @@ def project_parser(sub: Any) -> None:
     p.add_argument("--due", type=day)
     p.add_argument("--need")
     p.add_argument("--kind", choices=STEP_KINDS)
-    p.add_argument("--session")
+    p.add_argument("--session", type=session_id, help="a session uuid, or '' for none")
     p.add_argument("--rec", help="the lead's recommendation")
     p.add_argument("--answer", help="the human's answer")
     p.add_argument("--waiting-on", type=waiter, help="lead, user or a name: who moves next")
