@@ -109,7 +109,7 @@ as `role`), `--settings` overrides `FLEET_WORKER_SETTINGS` (both resolve against
 without them the worker takes its settings' default. NAME is lowercase letters, digits, `.` and
 `-` (2 to 64 chars) with an optional `[1m]`; LEVEL is `low`, `medium`, `high`, `xhigh` or `max`.
 Claude can swap a model it cannot use for another one: check the session's model. `--step`
-records the model on the step (`''` for the default).
+records the model and effort on the step (`''` for the default).
 Give `--text` or `--text-file` (at most 10000 bytes, a tmux limit), not both. Links are never cut:
 a project whose links do not fit in one line is refused.
 
@@ -212,7 +212,8 @@ data that any process on any host can write, so the runner chooses everything th
 row gives only the item, folder, tmux name, project, step, prompt, `model` and `effort`
 (`fleet dispatch --model --effort`). The runner gives the rest: its `--settings` (refused if
 missing or in `FLEET_DIR`), `FLEET_CLAUDE`, `FLEET_TMUX`, `FLEET_ROLE=worker`,
-`--permission-mode auto`, and an argv with no shell. Other row keys are ignored.
+`--permission-mode auto`, and an argv with no shell. Other row keys are ignored, so a runner
+from before `--model` starts the worker on its settings default: update the runner first.
 
 It refuses a row (an outbox row `gone`, need `dispatch refused: <why>`) when the id is not a
 UUID, `from` is not the name of its file, the row is over 1 hour old, the folder is not below
@@ -222,8 +223,8 @@ prompt is over 10000 bytes. It waits (and tries again on the next run) while the
 is missing or its sha256 differs, or while the dispatcher's project file does not show that
 step busy with this session. Each time the reason a row waits changes, it writes one outbox
 row `wait`, need `dispatch waits: <why>` (ids and reasons in `dispatch-waited.jsonl`). Claude
-runs a folder's
-`.claude/settings.json` hooks, so a folder in a synced tree would let another host choose code.
+runs a folder's `.claude/settings.json` hooks, so a folder in a synced tree would let another
+host choose code.
 It refuses a `send` row with no live session of its own dispatches, or with bad text, on its
 stderr only: a gone row there would show a worker that never ran. Each tmux call has a 10 s
 timeout. The worker gets `FLEET_DIR`, `FLEET_HOST` and `FLEET_RESULTS`, so its hooks write where

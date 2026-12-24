@@ -1769,12 +1769,13 @@ class HostTest(FleetCase):
                 claude = json.loads((self.root / "claude.json").read_text())
                 self.assertEqual(claude[-7:], ["auto"] + flags + ["--", "do x"])
                 step = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
-                self.assertEqual(step["model"], "claude-opus-5-5[1m]")
+                self.assertEqual((step["model"], step["effort"]), ("claude-opus-5-5[1m]", "xhigh"))
         self.ok(*self.dispatch_args())
         claude = json.loads((self.root / "claude.json").read_text())
         self.assertEqual(claude[-4:], ["--permission-mode", "auto", "--", "do x"])
         self.assertFalse({"--model", "--effort"} & set(claude))
-        self.assertEqual(fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]["model"], "")
+        step = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
+        self.assertEqual((step["model"], step["effort"]), ("", ""))
 
     def test_dispatch_refuses_a_bad_model_or_effort(self) -> None:
         self.beat("mac-1")
@@ -1789,11 +1790,15 @@ class HostTest(FleetCase):
         self.assertEqual((self.starts(), self.box.exists()), ([], False))
 
     def test_runner_starts_a_remote_row_with_its_model_and_effort(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
         self.beat("mac-1")
         flags = ["--model", "fable", "--effort", "max"]
-        sid = self.ok(*self.dispatch_args()[:7], "--host", "mac-1", "--name", "w1", *flags).strip()
+        sid = self.ok(*self.dispatch_args("--host", "mac-1", "--name", "w1", *flags)).strip()
         row = list(fl.read(self.box / "hosta.jsonl"))[-1]
         self.assertEqual((row["id"], row["model"], row["effort"]), (sid, "fable", "max"))
+        step = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
+        self.assertEqual((step["model"], step["effort"]), ("fable", "max"))
         plain = self.put(name="w2")
         self.assertEqual(self.runner().returncode, 0)
         claude = [argv[argv.index("--") + 1 :] for argv in self.starts()]

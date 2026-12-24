@@ -627,7 +627,7 @@ def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str) -
     # checks the .txt and the busy step before it takes the row, so the row goes last.
     if args.step:
         fields = {"state": "busy", "session": sid, "folder": where, "name": args.name, "host": to}
-        fields.update(model=args.model or "")
+        fields.update(model=args.model or "", effort=args.effort or "")
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     fl.write_file(fl.dispatch_path().with_suffix("") / (sid + ".txt"), data)
     item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
@@ -699,7 +699,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     fl.append(fl.inbox_path(), item)
     if args.step:
         fields = {"state": "busy", "session": sid, "folder": folder, "name": name}
-        fields.update(host=fl.host(), model=args.model or "")
+        fields.update(host=fl.host(), model=args.model or "", effort=args.effort or "")
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     print(sid)
     return 0
