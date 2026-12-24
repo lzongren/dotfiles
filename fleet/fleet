@@ -58,6 +58,8 @@ ICON_TAGS |= {SVG + t for t in ("polygon", "rect", "title", "desc")}
 # "<!" and "<?" too: a DOCTYPE entity, comment or CDATA parses one way here, another in HTML.
 ICON_UNSAFE = re.compile(r"<script|<image|<!|<\?|href|url\(|\bon\w*\s*=", re.IGNORECASE)
 ICON_MAX = 8192
+MODEL_NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}(\[1m\])?")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 def tmux() -> str:
@@ -537,6 +539,8 @@ def start_shade(
     settings: Optional[str],
     text: str,
     resume: Optional[str] = None,
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
 ) -> None:
     """Start claude in a new tmux session; no shell, and never a permission bypass flag."""
     argv = [tmux(), "new-session", "-d", "-s", name, "-c", folder]
@@ -546,8 +550,13 @@ def start_shade(
     argv += ["--", claude, "--resume" if resume else "--session-id", resume or sid, "-n", name]
     if settings:
         argv += ["--settings", settings]
+    argv += ["--permission-mode", "auto"]
+    if model:
+        argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
     # "--" so a task text that starts with "-" is the prompt, not a claude flag.
-    argv += ["--permission-mode", "auto", "--", text]
+    argv += ["--", text]
     subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, timeout=TMUX_TIMEOUT)
 
 
@@ -618,6 +627,7 @@ def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str) -
     # checks the .txt and the busy step before it takes the row, so the row goes last.
     if args.step:
         fields = {"state": "busy", "session": sid, "folder": where, "name": args.name, "host": to}
+        fields.update(model=args.model or "")
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     fl.write_file(fl.dispatch_path().with_suffix("") / (sid + ".txt"), data)
     item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
@@ -627,6 +637,7 @@ def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str) -
     row: fl.Row = {"v": 1, "id": sid, "kind": "start", "to": to, "from": fl.host()}
     row.update(item=args.item, folder=where, name=args.name, project=args.project or "")
     row.update(step=args.step or "", sha=hashlib.sha256(data).hexdigest(), at=fl.now())
+    row.update(model=args.model or "", effort=args.effort or "")
     fl.append(fl.dispatch_path(), row)
     print(sid)
     return 0
@@ -681,14 +692,14 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if settings:
         settings = os.path.abspath(os.path.expanduser(settings))
     env = shade_env(args.item, args.project, args.step, settings, args.role)
-    start_shade(name, folder, sid, env, settings, text, args.resume)
+    start_shade(name, folder, sid, env, settings, text, args.resume, args.model, args.effort)
     item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
     item.update(state="dispatched", folder=folder, at=fl.now())
     item.setdefault("text", text)
     fl.append(fl.inbox_path(), item)
     if args.step:
         fields = {"state": "busy", "session": sid, "folder": folder, "name": name}
-        fields.update(host=fl.host())
+        fields.update(host=fl.host(), model=args.model or "")
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     print(sid)
     return 0
@@ -728,7 +739,8 @@ def work_folder(raw: Any) -> str:
 
 
 def check_start(row: fl.Row) -> None:
-    for key, check in (("name", tmux_name), ("project", project_id), ("step", step_id)):
+    checks = [("name", tmux_name), ("project", project_id), ("step", step_id)]
+    for key, check in checks + [("model", model_name), ("effort", effort_level)]:
         if key == "name" or row.get(key):
             try:
                 check(str(row.get(key) or ""))
@@ -846,7 +858,8 @@ def run_row(
         os.makedirs(folder, exist_ok=True)
         env = shade_env(row["item"], row.get("project"), row.get("step"), settings, "worker")
         env["FLEET_RESULTS"] = str(results)
-        start_shade(name, folder, row["id"], env, settings, text)
+        model, effort = str(row.get("model") or ""), str(row.get("effort") or "")
+        start_shade(name, folder, row["id"], env, settings, text, None, model, effort)
     except (OSError, subprocess.SubprocessError) as exc:
         if row["kind"] == "send":
             reason = exc if isinstance(exc, OSError) else type(exc).__name__
@@ -1329,6 +1342,18 @@ def session_id(text: str) -> str:
     return text
 
 
+def model_name(text: str) -> str:
+    if not MODEL_NAME.fullmatch(text):
+        raise ValueError(text)
+    return text
+
+
+def effort_level(text: str) -> str:
+    if text not in EFFORTS:
+        raise ValueError(text)
+    return text
+
+
 def tmux_name(text: str) -> str:
     if not re.match(r"^[^-.:\s][^.:\s]*$", text):
         raise ValueError(text)
@@ -1440,6 +1465,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--settings", metavar="PATH")
     p.add_argument("--name", type=tmux_name)
     p.add_argument("--host", help="a host id, or mac; its runner starts the worker")
+    p.add_argument("--model", type=model_name, metavar="NAME", help="claude --model; else settings")
+    p.add_argument("--effort", choices=EFFORTS, help="claude --effort; else settings")
     p.set_defaults(fn=cmd_dispatch)
 
     p = sub.add_parser("run-dispatches", help="start the workers other hosts dispatched here")

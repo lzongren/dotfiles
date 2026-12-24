@@ -44,6 +44,7 @@ hostname. Folder: `FLEET_DIR`, default `~/fleet`.
 | `fleet rows`, `fleet inbox` | folded rows of all hosts, folded inbox (`--json`, `--state new`) |
 | `fleet inbox-add` | append to this host's inbox file |
 | `fleet dispatch --item --folder --text` | start `claude` in a new tmux session `cc-<folder>` |
+| `fleet dispatch --model NAME --effort LEVEL` | the same, with `claude --model` / `--effort` |
 | `fleet dispatch --host`, `fleet run-dispatches` | start a worker on another host, by its runner |
 | `fleet send --row --text` | type text into the row's tmux pane, then Enter |
 | `fleet reap`, `fleet compact` | mark rows of dead pids `gone`; rewrite files over 500 lines |
@@ -104,6 +105,11 @@ it records the session and folder on the step (a fresh dispatch records its new 
 to resume that step in another folder. `--role` sets `FLEET_ROLE` (default `worker`; rows carry it
 as `role`), `--settings` overrides `FLEET_WORKER_SETTINGS` (both resolve against your cwd),
 `--name` is the exact tmux session (an error if it exists), `--folder` is created when missing.
+`--model NAME` and `--effort LEVEL` add `claude --model` and `--effort` (also on `--resume`);
+without them the worker takes its settings' default. NAME is lowercase letters, digits, `.` and
+`-` (2 to 64 chars) with an optional `[1m]`; LEVEL is `low`, `medium`, `high`, `xhigh` or `max`.
+Claude can swap a model it cannot use for another one: check the session's model. `--step`
+records the model on the step (`''` for the default).
 Give `--text` or `--text-file` (at most 10000 bytes, a tmux limit), not both. Links are never cut:
 a project whose links do not fit in one line is refused.
 
@@ -203,19 +209,20 @@ the same call sets another `--state`.
 The runner takes each row to its own host id once. It records the ids in
 `$FLEET_STATE_DIR/dispatch-taken.jsonl` (default `~/.local/state/fleet`, not synced). A row is
 data that any process on any host can write, so the runner chooses everything that runs. The
-row gives only the item, folder, tmux name, project, step and prompt. The runner gives the rest:
-its `--settings` (refused if missing or in `FLEET_DIR`), `FLEET_CLAUDE`, `FLEET_TMUX`,
-`FLEET_ROLE=worker`, `--permission-mode auto`, and an argv with no shell. Other row keys are
-ignored.
+row gives only the item, folder, tmux name, project, step, prompt, `model` and `effort`
+(`fleet dispatch --model --effort`). The runner gives the rest: its `--settings` (refused if
+missing or in `FLEET_DIR`), `FLEET_CLAUDE`, `FLEET_TMUX`, `FLEET_ROLE=worker`,
+`--permission-mode auto`, and an argv with no shell. Other row keys are ignored.
 
 It refuses a row (an outbox row `gone`, need `dispatch refused: <why>`) when the id is not a
 UUID, `from` is not the name of its file, the row is over 1 hour old, the folder is not below
-`FLEET_WORK_DIR` (default `~/fleet-work`) after symlinks or is in `FLEET_DIR`, the name, project
-or step is bad, the tmux session exists, or the prompt is over 10000 bytes. It waits (and tries
-again on the next run) while the prompt file is missing or its sha256 differs, or while the
-dispatcher's project file does not show that step busy with this session. Each time the reason a
-row waits changes, it writes one outbox row `wait`, need `dispatch waits: <why>` (ids and reasons
-in `dispatch-waited.jsonl`). Claude runs a folder's
+`FLEET_WORK_DIR` (default `~/fleet-work`) after symlinks or is in `FLEET_DIR`, the name, project,
+step, model or effort is bad (the checks of `fleet dispatch`), the tmux session exists, or the
+prompt is over 10000 bytes. It waits (and tries again on the next run) while the prompt file
+is missing or its sha256 differs, or while the dispatcher's project file does not show that
+step busy with this session. Each time the reason a row waits changes, it writes one outbox
+row `wait`, need `dispatch waits: <why>` (ids and reasons in `dispatch-waited.jsonl`). Claude
+runs a folder's
 `.claude/settings.json` hooks, so a folder in a synced tree would let another host choose code.
 It refuses a `send` row with no live session of its own dispatches, or with bad text, on its
 stderr only: a gone row there would show a worker that never ran. Each tmux call has a 10 s
