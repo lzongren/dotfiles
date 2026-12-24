@@ -212,6 +212,8 @@ their own: `{"total": N, "by_session": {"<session id>": n}}`. For each claude ro
 is not `gone`, n is the number of `~/.claude/projects/*/<session id>/subagents/agent-*.jsonl` and
 `.../subagents/workflows/*/agent-*.jsonl` files changed in the last 120 s. Only file mtimes are
 read. Codex rows and sessions with no fresh file are left out; a host with no runner has no field.
+The number means "wrote in the last 120 s", not "running": a sub-agent in a long tool call
+drops out, and one that just finished stays in for up to 120 s.
 
 The runner takes each row to its own host id once. It records the ids in
 `$FLEET_STATE_DIR/dispatch-taken.jsonl` (default `~/.local/state/fleet`, not synced). A row is
