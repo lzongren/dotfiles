@@ -1989,6 +1989,25 @@ class HostTest(FleetCase):
         self.assertNotIn(send, self.mac_rows())
         self.assertEqual(self.mac_rows()[row["id"]]["state"], "busy")
 
+    def test_runner_heartbeat_counts_fresh_subagents(self) -> None:
+        live, gone, codex = (str(uuid.uuid4()) for _ in range(3))
+        out = fl.fleet_dir() / "outbox" / "mac-1.jsonl"
+        out.parent.mkdir(parents=True)
+        fl.append(out, {"v": 1, "id": live, "agent": "claude", "state": "busy"})
+        fl.append(out, {"v": 1, "id": gone, "agent": "claude", "state": "gone"})
+        fl.append(out, {"v": 1, "id": codex, "agent": "codex", "state": "busy"})
+        old = time.time() - 600
+        for sid in (live, gone, codex):
+            sub = self.home / ".claude" / "projects" / "-p" / sid / "subagents"
+            files = ["agent-a.jsonl", "agent-old.jsonl", "agent-a.meta.json"]
+            files += ["workflows/wf_1/agent-b.jsonl", "workflows/wf_1/journal.jsonl"]
+            for name in files:
+                fl.write_file(sub / name, b"{}\n")
+            os.utime(str(sub / "agent-old.jsonl"), (old, old))
+        self.assertEqual(self.runner().returncode, 0)
+        beat = json.loads((fl.fleet_dir() / "hosts" / "mac-1.json").read_text())
+        self.assertEqual(beat["subagents"], {"total": 2, "by_session": {live: 2}})
+
     def test_runner_heartbeat_and_tmux_timeout(self) -> None:
         self.assertEqual(self.runner().returncode, 0)
         beat = json.loads((fl.fleet_dir() / "hosts" / "mac-1.json").read_text())
