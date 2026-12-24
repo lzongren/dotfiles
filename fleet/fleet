@@ -38,6 +38,7 @@ ITEM_MAX = 200
 TMUX_TIMEOUT = 10.0
 RUNNER_FRESH_MIN = 10
 DISPATCH_TTL_S = 3600
+SUBAGENT_FRESH_S = 120
 SET_FIELDS = ("title", "folder", "status", "note", "flagged", "due", "defer", "phase", "owner")
 STEP_FIELDS = ("title", "state", "due", "need", "kind", "session", "rec", "answer", "waiting_on")
 STEP_TEXT = ("need", "rec", "answer", "checked")
@@ -870,6 +871,28 @@ def run_row(
     runner_row(row, "busy", "dispatched from {}".format(stem), "tmux:" + name, folder)
 
 
+def subagents(rows: Dict[str, fl.Row], at: float) -> Dict[str, Any]:
+    """Sub-agent transcripts written in the last SUBAGENT_FRESH_S, per live claude row."""
+    projects = Path.home() / ".claude" / "projects"
+    by: Dict[str, int] = {}
+    for sid, row in rows.items():
+        if row.get("state") == "gone" or row.get("agent") == "codex":
+            continue
+        # The id is a glob pattern below: a synced row must not widen it.
+        if not re.fullmatch(r"[0-9A-Za-z-]+", sid):
+            continue
+        n = 0
+        for pattern in ("*/{}/subagents/agent-*.jsonl", "*/{}/subagents/workflows/*/agent-*.jsonl"):
+            for path in projects.glob(pattern.format(sid)):
+                try:
+                    n += at - path.stat().st_mtime <= SUBAGENT_FRESH_S
+                except OSError:
+                    pass
+        if n:
+            by[sid] = n
+    return {"total": sum(by.values()), "by_session": by}
+
+
 def cmd_run_dispatches(args: argparse.Namespace) -> int:
     settings = os.path.realpath(args.settings)
     if not os.path.isfile(settings) or within(settings, os.path.realpath(str(fl.fleet_dir()))):
@@ -877,6 +900,7 @@ def cmd_run_dispatches(args: argparse.Namespace) -> int:
         return 1
     me = fl.host()
     beat = {"v": 1, "id": me, "os": sys.platform, "at": fl.now()}
+    beat["subagents"] = subagents(fl.fold(fl.read(fl.outbox_path())), time.time())
     fl.write_file(fl.fleet_dir() / "hosts" / (me + ".json"), json.dumps(beat).encode() + b"\n")
     state = fl.state_dir() / "dispatch-taken.jsonl"
     with fl.Locked(fl.state_dir() / "runner"):

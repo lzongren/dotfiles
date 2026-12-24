@@ -206,6 +206,13 @@ needs `--name` and refuses `--resume` and `--role plead`. A folder under `$HOME`
 UUID (or `''`) and refuses to change the session of a step busy on another host's dispatch unless
 the same call sets another `--state`.
 
+Each run rewrites `hosts/<id>.json`: `{"v", "id", "os", "at", "subagents"}`. `subagents` counts
+the Agent and Workflow sub-agents that run inside this host's claude workers, which have no row of
+their own: `{"total": N, "by_session": {"<session id>": n}}`. For each claude row of this host that
+is not `gone`, n is the number of `~/.claude/projects/*/<session id>/subagents/agent-*.jsonl` and
+`.../subagents/workflows/*/agent-*.jsonl` files changed in the last 120 s. Only file mtimes are
+read. Codex rows and sessions with no fresh file are left out; a host with no runner has no field.
+
 The runner takes each row to its own host id once. It records the ids in
 `$FLEET_STATE_DIR/dispatch-taken.jsonl` (default `~/.local/state/fleet`, not synced). A row is
 data that any process on any host can write, so the runner chooses everything that runs. The
