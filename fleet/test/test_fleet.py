@@ -1187,6 +1187,13 @@ class ProjectTest(FleetCase):
             (["--question", "q" * 601, "--rec", "r"], "over 600 characters"),
             (["--question", "Why?", "--rec", " "], "non-empty --rec"),
             (["--question", " ship  IT, now! ", "--rec", "r"], "step q1 asks this already"),
+            (["--question", "Which?", "--rec", "a", "--option", "b"], "first --option must be"),
+            (
+                ["--question", "Which?", "--rec", "a"] + ["--option", "a"] * 10,
+                "at most 9 --option",
+            ),
+            (["--question", "Which?", "--rec", "a", "--option", "a", "--option", " "], "is empty"),
+            (["--question", "Which?", "--rec", "a"] + ["--option", "a"] * 2, "are the same"),
         ):
             with self.subTest(why=why):
                 done = self.fleet(*(base + argv))
@@ -1208,8 +1215,8 @@ class ProjectTest(FleetCase):
         line = "ASK proj:{1}#q{0}: Q {0}? (rec: R {0}) https://x/{0}"
         shown = [line.format(n, "ab"[n % 2]) for n in range(1, 6)]
         stamps = ["2026-12-01T10:00:0{}Z ".format(n) for n in range(1, 6)]
-        how = "answer: reply to this self-DM message, or tick in OmniFocus = rec, or note"
-        how += " 'answer: ...'"
+        how = "answer: tap :+1: = rec or :-1: = no on this self-DM message, reply to it,"
+        how += " or tick in OmniFocus = rec, or note 'answer: ...'"
         last = shown[-1] + " | evidence: a.py:1 | checked: read a.py:1, it drops X | " + how
         self.assertEqual(out.splitlines(), [a + b for a, b in zip(stamps, shown)] + [last])
         row = next(fl.read(fl.asks_path()))
@@ -1223,6 +1230,35 @@ class ProjectTest(FleetCase):
         self.assertEqual(
             [step[k] for k in keys], ["q0", "Q 0?", "ask", "ask", "user", "Q 0?", "R 0"]
         )
+
+    def test_tap_options_refuse_blank_and_duplicate(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        self.assertEqual(cli.tap_options(["a", " b  c "], "a"), ["a", "b c"])
+        self.assertEqual(cli.tap_options([], "a"), [])
+        for texts, why in (
+            (["a", " "], "--option is empty"),
+            (["a", "b c", "b  c"], "two --option are the same"),
+            (["b"], "first --option must be"),
+            (["a"] * 10, "at most 9 --option"),
+        ):
+            err = io.StringIO()
+            with self.subTest(why=why), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as stop:
+                    cli.tap_options(texts, "a")
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn(why, err.getvalue())
+
+    def test_ask_options_are_stored_and_printed_numbered(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        argv = ["--project", "proj:a", "--step", "q1", "--question", "Which plan?"]
+        argv += ["--rec", "plan A", "--option", "plan A", "--option", " plan  B "]
+        out = self.ask(*argv, at="2026-12-01T10:00:00Z")
+        last = out.splitlines()[-1]
+        self.assertIn(" | options: :one: plan A; :two: plan B | ", last)
+        how = "answer: tap :one:..:two: for an option, :+1: = rec or :-1: = no on this self-DM"
+        how += " message, reply to it, or tick in OmniFocus = rec, or note 'answer: ...'"
+        self.assertTrue(last.endswith(" | " + how))
+        self.assertEqual(next(fl.read(fl.asks_path()))["options"], ["plan A", "plan B"])
 
     def test_ask_reword_check(self) -> None:
         self.ok("project", "set", "--id", "proj:a", "--title", "A")
