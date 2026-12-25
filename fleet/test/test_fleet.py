@@ -2007,6 +2007,37 @@ class HostTest(FleetCase):
         self.assertEqual(self.runner().returncode, 0)
         beat = json.loads((fl.fleet_dir() / "hosts" / "mac-1.json").read_text())
         self.assertEqual(beat["subagents"], {"total": 2, "by_session": {live: 2}})
+        self.assertEqual(beat["sessions"]["fresh"], {s: [0, 1, 1] for s in (live, gone, codex)})
+        self.assertEqual(len(beat["sessions"]["buckets"]["series"]), 288)
+
+    def test_runner_sessions_bucket_every_transcript_once_per_5_minutes(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        proj = self.home / ".claude" / "projects" / "-p"
+        sid, idle = str(uuid.uuid4()), str(uuid.uuid4())
+        wf = proj / sid / "subagents" / "workflows" / "wf_1"
+        files = [proj / (sid + ".jsonl"), proj / sid / "subagents" / "agent-a.jsonl"]
+        files += [wf / "agent-b.jsonl", wf / "agent-c.jsonl", wf / "journal.jsonl"]
+        files += [proj / sid / "subagents" / "agent-a.meta.json", proj / (idle + ".jsonl")]
+        base = 1800000000 // 300 * 300
+        for path in files:
+            fl.write_file(path, b"{}\n")
+            os.utime(str(path), (base + 5, base + 5))
+        os.utime(str(files[-1]), (base - 3000, base - 3000))
+        first = cli.sessions(base + 10)
+        self.assertEqual(first["fresh"], {sid: [1, 1, 2]})
+        self.assertEqual(first["buckets"]["start"], base - 288 * 300)
+        self.assertEqual(first["buckets"]["series"], [None] * 288)
+        os.utime(str(wf / "agent-c.jsonl"), (base + 200, base + 200))
+        cli.sessions(base + 250)
+        later = cli.sessions(base + 310)
+        self.assertEqual(later["fresh"], {sid: [0, 0, 1]})
+        self.assertEqual(later["buckets"]["series"][-1], [1, 1, 2])
+        self.assertEqual(later["buckets"]["series"][-2], None)
+        fl.write_file(self.root / "st" / "sessions.json", b"[1]")
+        day = cli.sessions(base + 310 + 24 * 3600)
+        self.assertEqual(day["buckets"]["series"], [None] * 288)
+        state = json.loads((self.root / "st" / "sessions.json").read_text())
+        self.assertEqual(list(state["counts"]), [str(base + 24 * 3600 + 300)])
 
     def test_runner_heartbeat_and_tmux_timeout(self) -> None:
         self.assertEqual(self.runner().returncode, 0)

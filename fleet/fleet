@@ -39,6 +39,13 @@ TMUX_TIMEOUT = 10.0
 RUNNER_FRESH_MIN = 10
 DISPATCH_TTL_S = 3600
 SUBAGENT_FRESH_S = 120
+SESSION_STEP_S = 300
+SESSION_BUCKETS = 24 * 3600 // SESSION_STEP_S
+SESSION_GLOBS = (
+    "*/*.jsonl",
+    "*/*/subagents/agent-*.jsonl",
+    "*/*/subagents/workflows/*/agent-*.jsonl",
+)
 SET_FIELDS = ("title", "folder", "status", "note", "flagged", "due", "defer", "phase", "owner")
 STEP_FIELDS = ("title", "state", "due", "need", "kind", "session", "rec", "answer", "waiting_on")
 STEP_TEXT = ("need", "rec", "answer", "checked")
@@ -893,6 +900,58 @@ def subagents(rows: Dict[str, fl.Row], at: float) -> Dict[str, Any]:
     return {"total": sum(by.values()), "by_session": by}
 
 
+def transcripts() -> List[Tuple[str, int, float, str]]:
+    projects = Path.home() / ".claude" / "projects"
+    out: List[Tuple[str, int, float, str]] = []
+    for kind, pattern in enumerate(SESSION_GLOBS):
+        for path in projects.glob(pattern):
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            part = path.relative_to(projects).parts[1]
+            out.append((part[: -len(".jsonl")] if kind == 0 else part, kind, mtime, str(path)))
+    return out
+
+
+def sessions(at: float) -> Dict[str, Any]:
+    """All Claude sessions of this host as counts: fresh per session id, and 5-minute buckets."""
+    path = fl.state_dir() / "sessions.json"
+    cur = int(at) // SESSION_STEP_S * SESSION_STEP_S
+    first = cur - SESSION_BUCKETS * SESSION_STEP_S
+    with fl.Locked(path):
+        try:
+            state = json.loads(path.read_text("utf-8"))
+            counts = {int(b): [int(n) for n in c] for b, c in state["counts"].items()}
+            seen = {int(b): [set(k) for k in c] for b, c in state["seen"].items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            counts, seen = {}, {}
+        # A bucket with no run in it stays out of counts, so readers tell "no runner" from 0.
+        counts.setdefault(cur, [0, 0, 0])
+        seen = {b: k for b, k in seen.items() if b >= cur - SESSION_STEP_S}
+        fresh: Dict[str, List[int]] = {}
+        for sid, kind, mtime, name in transcripts():
+            if at - mtime <= SUBAGENT_FRESH_S:
+                fresh.setdefault(sid, [0, 0, 0])[kind] += 1
+            b = int(mtime) // SESSION_STEP_S * SESSION_STEP_S
+            if b >= cur - SESSION_STEP_S and b in counts:
+                seen.setdefault(b, [set(), set(), set()])[kind].add(
+                    hashlib.sha256(name.encode()).hexdigest()[:16]
+                )
+        for b, keys in seen.items():
+            counts[b] = [len(k) for k in keys]
+        counts = {b: c for b, c in counts.items() if b >= first}
+        state = {
+            "v": 1,
+            "counts": {str(b): c for b, c in counts.items()},
+            "seen": {str(b): [sorted(k) for k in keys] for b, keys in seen.items()},
+        }
+        fl.write_file(path, json.dumps(state).encode())
+    series = [counts.get(b) for b in range(first, cur, SESSION_STEP_S)]
+    buckets = {"start": first, "step": SESSION_STEP_S, "series": series}
+    return {"fresh": fresh, "buckets": buckets}
+
+
 def cmd_run_dispatches(args: argparse.Namespace) -> int:
     settings = os.path.realpath(args.settings)
     if not os.path.isfile(settings) or within(settings, os.path.realpath(str(fl.fleet_dir()))):
@@ -900,7 +959,9 @@ def cmd_run_dispatches(args: argparse.Namespace) -> int:
         return 1
     me = fl.host()
     beat = {"v": 1, "id": me, "os": sys.platform, "at": fl.now()}
-    beat["subagents"] = subagents(fl.fold(fl.read(fl.outbox_path())), time.time())
+    at = time.time()
+    beat["subagents"] = subagents(fl.fold(fl.read(fl.outbox_path())), at)
+    beat["sessions"] = sessions(at)
     fl.write_file(fl.fleet_dir() / "hosts" / (me + ".json"), json.dumps(beat).encode() + b"\n")
     state = fl.state_dir() / "dispatch-taken.jsonl"
     with fl.Locked(fl.state_dir() / "runner"):
