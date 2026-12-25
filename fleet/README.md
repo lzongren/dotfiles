@@ -215,6 +215,24 @@ read. Codex rows and sessions with no fresh file are left out; a host with no ru
 The number means "wrote in the last 120 s", not "running": a sub-agent in a long tool call
 drops out, and one that just finished stays in for up to 120 s.
 
+The beat also has `sessions`, which counts every Claude session of the host, fleet row or not, so
+a reader can count the sessions that have no row and draw a 24 h chart. A transcript is a main
+session (`~/.claude/projects/*/<id>.jsonl`), a sub-agent (`.../<id>/subagents/agent-*.jsonl`) or a
+workflow agent (`.../<id>/subagents/workflows/*/agent-*.jsonl`), in that order in each triple:
+
+```json
+{"fresh": {"<session id>": [main, subagent, workflow]},
+ "buckets": {"start": 1798200000, "step": 300, "series": [[main, subagent, workflow], null]}}
+```
+
+`fresh` has each session with a transcript changed in the last 120 s. `series` has the 288
+five-minute buckets of the 24 h before the current bucket, oldest first; a transcript counts once in
+a bucket when its mtime falls in it at a run. A bucket is `null` when no run happened in it (runner
+stopped or host asleep), so a reader can tell "no data" from 0. The runner keeps the open buckets in
+`$FLEET_STATE_DIR/sessions.json` (hashes of transcript paths and counts, not synced). The beat holds
+session ids and counts only: no paths, project names or titles. Readers ignore keys they do not
+know, and must check types and bounds, because a beat is synced data from another host.
+
 The runner takes each row to its own host id once. It records the ids in
 `$FLEET_STATE_DIR/dispatch-taken.jsonl` (default `~/.local/state/fleet`, not synced). A row is
 data that any process on any host can write, so the runner chooses everything that runs. The
