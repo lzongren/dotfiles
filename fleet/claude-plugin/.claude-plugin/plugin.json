@@ -1,0 +1,5 @@
+{
+  "name": "fleet",
+  "version": "0.1.0",
+  "description": "Append a fleet outbox row on each Claude Code session state change"
+}
