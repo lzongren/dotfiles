@@ -1808,6 +1808,71 @@ class HostTest(FleetCase):
         self.assertEqual(self.mac_rows()[plain["id"]]["state"], "busy")
         self.assertEqual(self.mac_rows()[sid]["state"], "busy")
 
+    def profile_file(self, name: str) -> str:
+        path = Path(self.settings).parent / "mcp-{}.json".format(name)
+        path.write_text('{"mcpServers": {}}')
+        return str(path)
+
+    def test_dispatch_profile_starts_only_its_mcp_servers(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        settings = ["--settings", str(self.settings)]
+        want = settings + ["--strict-mcp-config", "--mcp-config", self.profile_file("code")]
+        want += ["--permission-mode", "auto", "--", "do x"]
+        for extra in ([], ["--resume", str(uuid.uuid4())]):
+            with self.subTest(extra=extra):
+                self.ok(*self.dispatch_args("--profile", "code", *settings, *extra))
+                claude = json.loads((self.root / "claude.json").read_text())
+                self.assertEqual(claude[-len(want) :], want)
+                step = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
+                self.assertEqual(step["profile"], "code")
+        for extra in ([], ["--profile", "full"]):
+            with self.subTest(extra=extra):
+                self.ok(*self.dispatch_args(*settings, *extra))
+                claude = json.loads((self.root / "claude.json").read_text())
+                self.assertFalse({"--strict-mcp-config", "--mcp-config"} & set(claude))
+                step = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
+                self.assertEqual(step["profile"], "full")
+
+    def test_dispatch_refuses_a_bad_or_missing_profile(self) -> None:
+        for name in ("Code", "../code", "-code", "code\n", "a" * 33, ""):
+            with self.subTest(name=name):
+                done = self.dispatch("--profile=" + name)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn("argument --profile", done.stderr)
+        done = self.dispatch("--profile", "code", "--settings", str(self.settings))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("no profile code on this host", done.stderr)
+        self.assertEqual(self.starts(), [])
+        self.assertFalse((self.work / "x").exists())
+
+    def test_profile_beside_a_link_to_the_settings_is_not_used(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        real = self.profile_file("code")
+        link = self.root / "link" / "worker.json"
+        link.parent.mkdir()
+        link.symlink_to(self.settings)
+        (link.parent / "mcp-other.json").write_text("{}")
+        self.assertEqual(cli.profile_config("code", str(link)), os.path.realpath(real))
+        with self.assertRaisesRegex(ValueError, "no profile other"):
+            cli.profile_config("other", str(link))
+
+    def test_runner_uses_its_own_profile_file(self) -> None:
+        path = self.profile_file("code")
+        slim = self.put(name="w1", profile="code")
+        full = self.put(name="w2", profile="full")
+        lost = self.put(name="w3", profile="nope")
+        self.assertEqual(self.runner().returncode, 0)
+        slim_argv, full_argv = self.starts()
+        at = slim_argv.index("--strict-mcp-config")
+        flags = ["--strict-mcp-config", "--mcp-config", path, "--permission-mode"]
+        self.assertEqual(slim_argv[at : at + 4], flags)
+        self.assertNotIn("--strict-mcp-config", full_argv)
+        rows = self.mac_rows()
+        self.assertEqual([rows[r["id"]]["state"] for r in (slim, full)], ["busy", "busy"])
+        self.assertEqual(rows[lost["id"]]["state"], "gone")
+        self.assertIn("no profile nope", rows[lost["id"]]["need"])
+
     def test_rows_to_another_host_are_left_alone(self) -> None:
         row = self.put(to="host-z")
         self.assertEqual(self.runner().returncode, 0)
@@ -1847,6 +1912,8 @@ class HostTest(FleetCase):
             {"model": "opus\n"},
             {"model": ["opus"]},
             {"effort": "ultra"},
+            {"profile": "../code"},
+            {"profile": ["code"]},
         ]
         live = str(uuid.uuid4())
         fl.append(fl.fleet_dir() / "outbox" / "mac-1.jsonl", {"id": live, "state": "busy"})

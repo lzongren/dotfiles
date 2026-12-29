@@ -68,6 +68,8 @@ ICON_UNSAFE = re.compile(r"<script|<image|<!|<\?|href|url\(|\bon\w*\s*=", re.IGN
 ICON_MAX = 8192
 MODEL_NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}(\[1m\])?")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+FULL = "full"
 
 
 def tmux() -> str:
@@ -539,6 +541,18 @@ def shade_env(
     return env
 
 
+def profile_config(profile: Optional[str], settings: Optional[str]) -> Optional[str]:
+    """mcp-<profile>.json beside the worker settings; None for the full profile."""
+    if not profile or profile == FULL:
+        return None
+    if not settings:
+        raise ValueError("profile {} needs worker settings".format(profile))
+    path = os.path.join(os.path.dirname(os.path.realpath(settings)), "mcp-{}.json".format(profile))
+    if not os.path.isfile(path):
+        raise ValueError("no profile {} on this host: {} is missing".format(profile, path))
+    return path
+
+
 def start_shade(
     name: str,
     folder: str,
@@ -549,6 +563,7 @@ def start_shade(
     resume: Optional[str] = None,
     model: Optional[str] = None,
     effort: Optional[str] = None,
+    mcp: Optional[str] = None,
 ) -> None:
     """Start claude in a new tmux session; no shell, and never a permission bypass flag."""
     argv = [tmux(), "new-session", "-d", "-s", name, "-c", folder]
@@ -558,6 +573,9 @@ def start_shade(
     argv += ["--", claude, "--resume" if resume else "--session-id", resume or sid, "-n", name]
     if settings:
         argv += ["--settings", settings]
+    # --mcp-config takes every word up to the next flag, so a flag must follow it.
+    if mcp:
+        argv += ["--strict-mcp-config", "--mcp-config", mcp]
     argv += ["--permission-mode", "auto"]
     if model:
         argv += ["--model", model]
@@ -635,7 +653,7 @@ def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str) -
     # checks the .txt and the busy step before it takes the row, so the row goes last.
     if args.step:
         fields = {"state": "busy", "session": sid, "folder": where, "name": args.name, "host": to}
-        fields.update(model=args.model or "", effort=args.effort or "")
+        fields.update(model=args.model or "", effort=args.effort or "", profile=args.profile)
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     fl.write_file(fl.dispatch_path().with_suffix("") / (sid + ".txt"), data)
     item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
@@ -645,7 +663,7 @@ def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str) -
     row: fl.Row = {"v": 1, "id": sid, "kind": "start", "to": to, "from": fl.host()}
     row.update(item=args.item, folder=where, name=args.name, project=args.project or "")
     row.update(step=args.step or "", sha=hashlib.sha256(data).hexdigest(), at=fl.now())
-    row.update(model=args.model or "", effort=args.effort or "")
+    row.update(model=args.model or "", effort=args.effort or "", profile=args.profile)
     fl.append(fl.dispatch_path(), row)
     print(sid)
     return 0
@@ -689,6 +707,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return dispatch_remote(args, to, folder, text)
     if args.name and has_session(args.name):
         sys.exit("fleet: tmux session {} exists".format(args.name))
+    if settings:
+        settings = os.path.abspath(os.path.expanduser(settings))
+    try:
+        mcp = profile_config(args.profile, settings)
+    except ValueError as exc:
+        sys.exit("fleet: {}".format(exc))
     os.makedirs(folder, exist_ok=True)
     name = args.name
     if not name:
@@ -697,10 +721,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         while has_session(name):
             name, n = "{}-{}".format(base, n), n + 1
     sid = args.resume or str(uuid.uuid4())
-    if settings:
-        settings = os.path.abspath(os.path.expanduser(settings))
     env = shade_env(args.item, args.project, args.step, settings, args.role)
-    start_shade(name, folder, sid, env, settings, text, args.resume, args.model, args.effort)
+    start_shade(name, folder, sid, env, settings, text, args.resume, args.model, args.effort, mcp)
     item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
     item.update(state="dispatched", folder=folder, at=fl.now())
     item.setdefault("text", text)
@@ -708,6 +730,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if args.step:
         fields = {"state": "busy", "session": sid, "folder": folder, "name": name}
         fields.update(host=fl.host(), model=args.model or "", effort=args.effort or "")
+        fields.update(profile=args.profile)
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     print(sid)
     return 0
@@ -748,7 +771,8 @@ def work_folder(raw: Any) -> str:
 
 def check_start(row: fl.Row) -> None:
     checks = [("name", tmux_name), ("project", project_id), ("step", step_id)]
-    for key, check in checks + [("model", model_name), ("effort", effort_level)]:
+    checks += [("model", model_name), ("effort", effort_level), ("profile", profile_name)]
+    for key, check in checks:
         if key == "name" or row.get(key):
             try:
                 check(str(row.get(key) or ""))
@@ -820,6 +844,7 @@ def run_row(
             raise ValueError("expired or no time")
         if row.get("kind") == "start":
             check_start(row)
+            mcp = profile_config(row.get("profile"), settings)
             folder = work_folder(row.get("folder"))
             data = start_ready(row, fl.fleet_dir() / "dispatch" / stem)
             text = data.decode("utf-8")
@@ -867,7 +892,7 @@ def run_row(
         env = shade_env(row["item"], row.get("project"), row.get("step"), settings, "worker")
         env["FLEET_RESULTS"] = str(results)
         model, effort = str(row.get("model") or ""), str(row.get("effort") or "")
-        start_shade(name, folder, row["id"], env, settings, text, None, model, effort)
+        start_shade(name, folder, row["id"], env, settings, text, None, model, effort, mcp)
     except (OSError, subprocess.SubprocessError) as exc:
         if row["kind"] == "send":
             reason = exc if isinstance(exc, OSError) else type(exc).__name__
@@ -1439,6 +1464,12 @@ def effort_level(text: str) -> str:
     return text
 
 
+def profile_name(text: str) -> str:
+    if not PROFILE_NAME.fullmatch(text):
+        raise ValueError(text)
+    return text
+
+
 def tmux_name(text: str) -> str:
     if not re.match(r"^[^-.:\s][^.:\s]*$", text):
         raise ValueError(text)
@@ -1552,6 +1583,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--host", help="a host id, or mac; its runner starts the worker")
     p.add_argument("--model", type=model_name, metavar="NAME", help="claude --model; else settings")
     p.add_argument("--effort", choices=EFFORTS, help="claude --effort; else settings")
+    only = "only the MCP servers of mcp-NAME.json beside the settings; full (default): all"
+    p.add_argument("--profile", type=profile_name, default=FULL, metavar="NAME", help=only)
     p.set_defaults(fn=cmd_dispatch)
 
     p = sub.add_parser("run-dispatches", help="start the workers other hosts dispatched here")
