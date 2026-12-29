@@ -45,6 +45,7 @@ hostname. Folder: `FLEET_DIR`, default `~/fleet`.
 | `fleet inbox-add` | append to this host's inbox file |
 | `fleet dispatch --item --folder --text` | start `claude` in a new tmux session `cc-<folder>` |
 | `fleet dispatch --model NAME --effort LEVEL` | the same, with `claude --model` / `--effort` |
+| `fleet dispatch --profile NAME` | the same, with only the MCP servers of `mcp-NAME.json` |
 | `fleet dispatch --host`, `fleet run-dispatches` | start a worker on another host, by its runner |
 | `fleet send --row --text` | type text into the row's tmux pane, then Enter |
 | `fleet reap`, `fleet compact` | mark rows of dead pids `gone`; rewrite files over 500 lines |
@@ -110,6 +111,11 @@ without them the worker takes its settings' default. NAME is lowercase letters, 
 `-` (2 to 64 chars) with an optional `[1m]`; LEVEL is `low`, `medium`, `high`, `xhigh` or `max`.
 Claude can swap a model it cannot use for another one: check the session's model. `--step`
 records the model and effort on the step (`''` for the default).
+`--profile NAME` adds `claude --strict-mcp-config --mcp-config <file>`, where the file is
+`mcp-NAME.json` in the folder of the worker settings: the session starts only those MCP servers and
+none from the user scope, a project or a plugin. Hooks, permissions and plugins stay as they are.
+`full` (the default) adds nothing. A profile with no file is refused. `--step` records it; give it
+again on `--resume`.
 Give `--text` or `--text-file` (at most 10000 bytes, a tmux limit), not both. Links are never cut:
 a project whose links do not fit in one line is refused.
 
@@ -236,16 +242,19 @@ know, and must check types and bounds, because a beat is synced data from anothe
 The runner takes each row to its own host id once. It records the ids in
 `$FLEET_STATE_DIR/dispatch-taken.jsonl` (default `~/.local/state/fleet`, not synced). A row is
 data that any process on any host can write, so the runner chooses everything that runs. The
-row gives only the item, folder, tmux name, project, step, prompt, `model` and `effort`
-(`fleet dispatch --model --effort`). The runner gives the rest: its `--settings` (refused if
+row gives only the item, folder, tmux name, project, step, prompt, `model`, `effort` and `profile`
+(`fleet dispatch --model --effort --profile`). The runner gives the rest: its `--settings` (refused if
 missing or in `FLEET_DIR`), `FLEET_CLAUDE`, `FLEET_TMUX`, `FLEET_ROLE=worker`,
 `--permission-mode auto`, and an argv with no shell. Other row keys are ignored, so a runner
-from before `--model` starts the worker on its settings default: update the runner first.
+from before `--model` starts the worker on its settings default, and one from before `--profile`
+starts it with every MCP server: update the runner first. The profile file is the runner's own,
+beside its `--settings`.
 
 It refuses a row (an outbox row `gone`, need `dispatch refused: <why>`) when the id is not a
 UUID, `from` is not the name of its file, the row is over 1 hour old, the folder is not below
 `FLEET_WORK_DIR` (default `~/fleet-work`) after symlinks or is in `FLEET_DIR`, the name, project,
-step, model or effort is bad (the checks of `fleet dispatch`), the tmux session exists, or the
+step, model, effort or profile is bad (the checks of `fleet dispatch`), the profile has no file on
+this host, the tmux session exists, or the
 prompt is over 10000 bytes. It waits (and tries again on the next run) while the prompt file
 is missing or its sha256 differs, or while the dispatcher's project file does not show that
 step busy with this session. Each time the reason a row waits changes, it writes one outbox
