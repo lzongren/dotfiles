@@ -77,7 +77,13 @@ fleet projects --status active
 
 `FLEET_WORKER_SETTINGS=<path>` adds `--settings <path>` to each worker. Every worker starts with
 `--permission-mode auto`. A project line stays
-under 4000 bytes: the CLI cuts the note (max 1500 chars) and step needs to fit. Folder and tag
+under 4000 bytes: the CLI cuts the note (max 1500 chars); on overflow it keeps only `id`,
+`title`, `state`, `kind`, `at`, `session` and `folder` of done and dropped steps (`fleet project
+compact --id` does this on demand; earlier lines and `archive/` keep the full steps). If the line is
+still too long, `session` and `folder` go too (then `metrics` can miss a re-dispatch and `--resume`
+does not check the folder). The step being written keeps all its fields. Last, it cuts the note and
+step texts, also of open steps: older text first, the longest first, and what this call wrote only
+if it is too long for the line even without the older text. Folder and tag
 paths use `/` (`person/alice` is a nested tag). Rows without a project go to `Fleet/Agents`.
 A step or project you close in OmniFocus opens again only when the lead changes its state or
 status after your tick (to reopen with no real change, set `--status hold` then `--status

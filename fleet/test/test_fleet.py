@@ -894,6 +894,141 @@ class ProjectTest(FleetCase):
         self.assertIn("does not fit in one line", str(stop.exception))
         self.assertEqual(fl.projects_path().read_bytes(), before)
 
+    def full_project(self) -> int:
+        def step(n: int) -> fl.Row:
+            return {
+                "id": "s{}".format(n),
+                "title": "t" * 100,
+                "state": "done",
+                "tags": ["who/x"],
+                "due": "",
+                "need": "",
+                "kind": "review-fix",
+                "session": "u" * 36,
+                "waiting_on": "lead",
+                "model": "opus",
+                "effort": "high",
+                "profile": "code",
+                "at": "2026-12-13T00:00:00Z",
+            }
+
+        opened = {"id": "open", "title": "O", "state": "todo", "need": "n" * 200}
+        links = [{"url": "https://x/{}".format(n), "kind": "cr", "state": "open"} for n in (0, 1)]
+        rec = {"id": "proj:a", "title": "A", "status": "active", "note": "", "links": links}
+        rec.update(steps=[step(n) for n in range(11)] + [opened], at="2026-12-13T00:00:00Z")
+        line = fl.encode(rec)
+        fl.projects_path().parent.mkdir(parents=True, exist_ok=True)
+        fl.projects_path().write_bytes(line)
+        return len(line)
+
+    def assert_slim(self, rec: fl.Row) -> None:
+        self.assertEqual([x["url"] for x in rec["links"]], ["https://x/0", "https://x/1"])
+        steps = {s["id"]: s for s in rec["steps"]}
+        self.assertEqual(steps["open"]["need"], "n" * 200)
+        self.assertEqual(steps["open"]["state"], "todo")
+        for n in range(11):
+            got = steps["s{}".format(n)]
+            self.assertEqual(sorted(got), ["at", "id", "kind", "session", "state", "title"])
+            self.assertEqual((got["title"], got["state"]), ("t" * 100, "done"))
+
+    def test_overflowing_write_slims_closed_steps_and_succeeds(self) -> None:
+        self.assertGreater(self.full_project(), 3500)
+        self.ok("project", "step", "--project", "proj:a", "--id", "new", "--title", "N" * 300)
+        line = fl.projects_path().read_bytes().splitlines()[-1]
+        self.assertLess(len(line) + 1, fl.MAX_LINE)
+        rec = json.loads(line)
+        self.assert_slim(rec)
+        self.assertEqual(rec["steps"][-1]["title"], "N" * 300)
+
+    def test_overflowing_close_keeps_what_it_wrote_on_its_step(self) -> None:
+        self.full_project()
+        argv = ["--state", "done", "--answer", "B", "--checked", "c" * 250]
+        argv += ["--evidence", "a.py:1 " + "e" * 250]
+        self.ok("project", "step", "--project", "proj:a", "--id", "open", *argv)
+        rec = self.project()
+        got = rec["steps"][-1]
+        self.assertEqual((got["need"], got["answer"], got["checked"]), ("n" * 200, "B", "c" * 250))
+        self.assertEqual(got["evidence"], ["a.py:1 " + "e" * 250])
+        self.assertEqual(sorted(rec["steps"][0]), ["at", "id", "kind", "session", "state", "title"])
+        self.ok("project", "step", "--project", "proj:a", "--id", "new", "--title", "N" * 900)
+        self.assertEqual(sorted(self.project()["steps"][-2]), ["at", "id", "state", "title"])
+
+    def test_close_in_a_full_record_cuts_the_old_note_not_the_new_answer(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A", "--note", "o" * 1500)
+        step = ["project", "step", "--project", "proj:a", "--id"]
+        for n in range(14):
+            self.ok(*step, "s{}".format(n), "--title", "t" * 60, "--state", "done")
+        self.ok(*step, "open", "--title", "O", "--need", "n" * 200)
+        new = {"answer": "B: take plan two", "checked": "c" * 250, "waiting_on": "lead"}
+        argv = ["--state", "done", "--answer", new["answer"], "--checked", new["checked"]]
+        argv += ["--waiting-on", "lead", "--evidence", "a.py:1 " + "e" * 250]
+        self.ok(*step, "open", *argv)
+        rec = self.project()
+        got = rec["steps"][-1]
+        self.assertEqual({k: got.get(k) for k in new}, new)
+        self.assertEqual(got["evidence"], ["a.py:1 " + "e" * 250])
+        self.assertLess(len(rec["note"]), 1500)
+
+    def test_fit_cuts_old_text_before_longer_new_text(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+
+        def rec() -> fl.Row:
+            steps = [{"id": s, "state": "todo", "need": s * 1200} for s in ("a", "b")]
+            return {"id": "proj:a", "note": "o" * 1000, "steps": steps, "x": "x" * 900}
+
+        got = cli.fit(rec(), "b", ["need"])
+        self.assertEqual(got["steps"][1]["need"], "b" * 1200)
+        self.assertLess(len(got["note"]) + len(got["steps"][0]["need"]), 2200)
+        got = cli.fit(rec(), fields=["note"])
+        self.assertEqual(got["note"], "o" * 1000)
+
+    def test_twenty_closed_steps_fit_without_session_and_folder(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        more = {"title": "t" * 50, "state": "done", "session": "u" * 36, "folder": "/f" * 25}
+        rec = {"id": "proj:a", "steps": [dict(more, id="s{}".format(n)) for n in range(20)]}
+        rec["steps"].append({"id": "open", "state": "todo", "need": "n" * 200})
+        got = cli.fit(rec)["steps"]
+        self.assertEqual(sorted(got[0]), ["id", "state", "title"])
+        self.assertEqual(got[-1]["need"], "n" * 200)
+
+    def test_metrics_count_a_redispatch_of_a_slimmed_step(self) -> None:
+        def put(at: str, state: str, session: str) -> None:
+            step = {"id": "s1", "title": "T", "state": state, "at": at, "session": session}
+            rec = {"id": "proj:a", "status": "active", "at": at, "steps": [dict(step, need="n")]}
+            fl.append(fl.projects_path(), rec)
+
+        put("2026-12-01T10:00:00Z", "busy", "x1")
+        put("2026-12-01T11:00:00Z", "dropped", "x1")
+        self.ok("project", "compact", "--id", "proj:a")
+        self.assertNotIn("need", self.project()["steps"][0])
+        put("2026-12-01T12:00:00Z", "busy", "x2")
+        put("2026-12-01T13:00:00Z", "done", "x2")
+        day = json.loads(self.fleet("metrics", "--json").stdout)[0]
+        self.assertEqual((day["steps_redispatched"], day["first_pass_rate"]), (1, 0.0))
+
+    def test_resume_of_a_slimmed_step_refuses_another_folder(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        step = {"id": "s1", "state": "done", "folder": "/x", "need": "n"}
+        rec = {"id": "proj:a", "steps": [step]}
+        cli.slim(rec)
+        step = rec["steps"][0]
+        self.assertNotIn("need", step)
+        cli.check_resume(step, "/x")
+        with self.assertRaises(SystemExit) as stop:
+            cli.check_resume(step, "/y")
+        self.assertIn("s1 ran in /x; resume there", str(stop.exception))
+
+    def test_project_compact_slims_closed_steps(self) -> None:
+        before = self.full_project()
+        done = self.fleet("project", "compact", "--id", "proj:a")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        rec = self.project()
+        self.assert_slim(rec)
+        after = len(json.dumps(rec, ensure_ascii=False).encode()) + 1
+        self.assertEqual(done.stdout, "proj:a: {} -> {} bytes\n".format(before, after))
+        missing = self.fleet("project", "compact", "--id", "proj:b")
+        self.assertIn("no project proj:b", missing.stderr)
+
     def test_dispatch_resume_role_settings_name_and_text_file(self) -> None:
         self.ok("project", "set", "--id", "proj:a", "--title", "A")
         self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
