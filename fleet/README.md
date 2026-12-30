@@ -141,9 +141,12 @@ note, above your `answer:` section.
 `fleet ask` is the one way a lead asks you something. It writes the step (kind and state `ask`,
 waiting on `user`), appends one line to `asks/<host>.jsonl`, prints the last 5 asks of all hosts
 and then the line to post: `ASK <project>#<step>: <question> (rec: <rec>) <link> | evidence:
-<e1>; <e2> | checked: <checked> | answer: reply in the thread, or tick in OmniFocus = rec, or note
-'answer: ...'`. A tick on an ask step means "take the rec". It posts nothing. It exits 2 with one
-line on stderr when the question is empty or over 600 characters, the rec is empty, `--evidence`
+<e1>; <e2> | options: :one: <rec>; :two: <option 2> | checked: <checked> | answer: tap ...`, the
+`options` part only with `--option`. Each `--option` (at most 9, the first one the rec) is one
+answer the human can tap as a `:one:`..`:nine:` reaction on the post; `:+1:` takes the rec and
+`:-1:` says no. A tick on an ask step means "take the rec". It posts nothing. It exits 2 with one
+line on stderr when the question is empty or over 600 characters, the rec is empty, an `--option`
+is blank or repeats another one, there are more than 9 or the first is not the rec, `--evidence`
 (1 to 5, each a URL, a `path:line` or `cmd -> result`, <= 300 chars) or `--checked` (what the lead
 opened or re-ran and what it showed, <= 300 chars) is missing or bad, or an open ask step in the
 project has the same question (case, spaces and punctuation ignored); `--replace` asks it again.

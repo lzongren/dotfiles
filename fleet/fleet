@@ -55,8 +55,10 @@ PROOF_MAX = 300
 PROOF_COUNT = 5
 PROOF_FORM = re.compile(r"https?://\S|\S:\d|\S\s*->\s*\S")
 HOW_TO_ANSWER = (
-    "answer: reply to this self-DM message, or tick in OmniFocus = rec, or note 'answer: ...'"
+    "answer: tap {}:+1: = rec or :-1: = no on this self-DM message, reply to it,"
+    " or tick in OmniFocus = rec, or note 'answer: ...'"
 )
+OPTION_EMOJI = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
 ASKS_SHOWN = 5
 PAGE_ASKS = 20
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -1102,7 +1104,25 @@ def ask_line(ask: fl.Row, full: bool = False) -> str:
     shown = [one_line(e, 120) for e in (ask.get("evidence") or [])[:2]]
     more = len(ask.get("evidence") or []) - len(shown)
     parts = [text, "evidence: " + "; ".join(shown) + (" (+{})".format(more) if more else "")]
-    return " | ".join(parts + ["checked: " + flat(ask.get("checked")), HOW_TO_ANSWER])
+    options = ask.get("options") or []
+    if options:
+        numbered = (":{}: {}".format(e, flat(o)) for e, o in zip(OPTION_EMOJI, options))
+        parts.append("options: " + "; ".join(numbered))
+    tap = ":one:..:{}: for an option, ".format(OPTION_EMOJI[len(options) - 1]) if options else ""
+    return " | ".join(parts + ["checked: " + flat(ask.get("checked")), HOW_TO_ANSWER.format(tap)])
+
+
+def tap_options(texts: List[str], rec: str) -> List[str]:
+    options = [flat(o) for o in texts]
+    if len(options) > len(OPTION_EMOJI):
+        refuse("ask takes at most {} --option".format(len(OPTION_EMOJI)))
+    if options and options[0] != rec:
+        refuse("the first --option must be the --rec")
+    if not all(options):
+        refuse("--option is empty")
+    if len(set(options)) < len(options):
+        refuse("two --option are the same")
+    return options
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
@@ -1114,6 +1134,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         refuse("question is over {} characters".format(ASK_MAX))
     if not rec:
         refuse("ask needs a non-empty --rec")
+    options = tap_options(args.option, rec)
     shown = proof(args.evidence, args.checked)
     seen = same_question(question)
     # fit() may cut a stored need; the asks log keeps the full question.
@@ -1138,9 +1159,16 @@ def cmd_ask(args: argparse.Namespace) -> int:
     ask = {"v": 1, "id": "{}#{}@{}".format(args.project, args.step, at), "at": at}
     ask.update(project=args.project, step=args.step, question=question, rec=rec, link=args.link)
     ask.update(shown)
+    if options:
+        ask["options"] = options
     fl.append(
         fl.asks_path(),
-        shrink(ask, [(ask, k) for k in ("rec", "question", "checked")] + evidence_cuts(ask)),
+        shrink(
+            ask,
+            [(ask, k) for k in ("rec", "question", "checked")]
+            + evidence_cuts(ask)
+            + [(options, n) for n in range(len(options))],
+        ),
     )
     for old in all_asks()[-ASKS_SHOWN:]:
         print("{} {}".format(old.get("at", ""), ask_line(old)))
@@ -1610,6 +1638,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--title")
     p.add_argument("--link", default="")
     p.add_argument("--replace", action="store_true", help="ask again a question already open")
+    p.add_argument(
+        "--option",
+        action="append",
+        default=[],
+        help="one answer the human can tap; the first is the --rec, at most 9",
+    )
     proof_args(p, True)
     p.set_defaults(fn=cmd_ask)
 
