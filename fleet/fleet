@@ -598,6 +598,23 @@ def profile_config(profile: Optional[str], settings: Optional[str]) -> Optional[
     return path
 
 
+def browser_env(name: str, project: Optional[str]) -> Dict[str, str]:
+    """Playwright MCP settings: the tab group in the user's browser names its lead, then closes."""
+    try:
+        row = fl.fold_dir("projects").get(project or "") or {}
+        match = re.fullmatch(r"plead:([\w.-]+)", str(row.get("owner")))
+    except (OSError, ValueError, RecursionError):  # A title must never stop a dispatch.
+        match = None
+    return {
+        "PLAYWRIGHT_MCP_SESSION_NAME": "Melinoë · " + (match.group(1) if match else name),
+        "PLAYWRIGHT_MCP_RESUME_SESSION": "true",
+        "PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT": "true",
+        # 12 h, for a shade that skips browser_close: its session lives on in tmux. Not shorter:
+        # it also closes a page that waits for the user.
+        "PLAYWRIGHT_MCP_IDLE_TIMEOUT": "43200000",
+    }
+
+
 def start_shade(
     name: str,
     folder: str,
@@ -612,7 +629,7 @@ def start_shade(
 ) -> None:
     """Start claude in a new tmux session; no shell, and never a permission bypass flag."""
     argv = [tmux(), "new-session", "-d", "-s", name, "-c", folder]
-    for key, value in env.items():
+    for key, value in {**env, **browser_env(name, env.get("FLEET_PROJECT"))}.items():
         argv += ["-e", "{}={}".format(key, value)]
     claude = os.environ.get("FLEET_CLAUDE", "claude")
     argv += ["--", claude, "--resume" if resume else "--session-id", resume or sid, "-n", name]

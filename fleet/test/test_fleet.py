@@ -76,6 +76,13 @@ def load_of_sync() -> Any:
     return load_script("of_sync", "of-sync")
 
 
+def browser_env(lead: str) -> List[str]:
+    """What a shade's Playwright MCP gets: its tab group's title, reuse, and close at the end."""
+    env = ["SESSION_NAME=Melinoë · " + lead, "RESUME_SESSION=true"]
+    env += ["CLOSE_TABS_ON_DISCONNECT=true", "IDLE_TIMEOUT=43200000"]
+    return ["PLAYWRIGHT_MCP_" + kv for kv in env]
+
+
 class FleetCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -574,7 +581,9 @@ class CommandTest(FleetCase):
             [
                 ["new-session", "-d", "-s", "cc-proj-2", "-c", str(folder), "-e", "FLEET_ITEM=of:9"]
                 + ["-e", "FLEET_ROLE=worker", "-e", "FLEET_DIR=" + self.env["FLEET_DIR"]]
-                + ["-e", "FLEET_HOST=hosta", "--", self.env["FLEET_CLAUDE"], "--session-id", sid]
+                + ["-e", "FLEET_HOST=hosta"]
+                + [x for kv in browser_env("cc-proj-2") for x in ("-e", kv)]
+                + ["--", self.env["FLEET_CLAUDE"], "--session-id", sid]
                 + ["-n", "cc-proj-2", "--permission-mode", "auto", "--", "do x"]
             ],
         )
@@ -817,7 +826,8 @@ class ProjectTest(FleetCase):
             ["-e", "FLEET_ITEM=i", "-e", "FLEET_ROLE=worker"]
             + ["-e", "FLEET_PROJECT=proj:a", "-e", "FLEET_STEP=s1"]
             + ["-e", "FLEET_WORKER_SETTINGS=" + settings]
-            + ["-e", "FLEET_DIR=" + self.env["FLEET_DIR"], "-e", "FLEET_HOST=hosta"],
+            + ["-e", "FLEET_DIR=" + self.env["FLEET_DIR"], "-e", "FLEET_HOST=hosta"]
+            + [x for kv in browser_env(start[start.index("-s") + 1]) for x in ("-e", kv)],
         )
         claude = json.loads((self.root / "claude.json").read_text())
         self.assertEqual(
@@ -828,6 +838,10 @@ class ProjectTest(FleetCase):
         self.assertEqual(step["name"], start[start.index("-s") + 1])
         self.assertEqual(self.fleet(*argv, "--name", "yarrow").returncode, 0)
         self.assertEqual(self.project()["steps"][0]["name"], "yarrow")
+        self.ok("project", "set", "--id", "proj:a", "--owner", "plead:ana")
+        self.assertEqual(self.fleet(*argv, "--name", "sorrel").returncode, 0)
+        start = [c for c in self.tmux_calls() if c[0] == "new-session"][-1]
+        self.assertIn(browser_env("ana")[0], start)
 
     def test_phase_owner_and_step_kind_session(self) -> None:
         self.ok("project", "set", "--id", "proj:a", "--title", "A")
@@ -1941,7 +1955,7 @@ class HostTest(FleetCase):
         self.assertFalse(self.box.exists())
 
     def test_runner_starts_a_dispatched_row_once(self) -> None:
-        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "set", "--id", "proj:a", "--title", "A", "--owner", "plead:ana")
         self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
         self.beat("mac-1")
         sid = self.ok(*self.dispatch_args("--host", "mac-1", "--name", "w1")).strip()
@@ -1951,6 +1965,7 @@ class HostTest(FleetCase):
         env = ["FLEET_ITEM=i", "FLEET_ROLE=worker", "FLEET_PROJECT=proj:a", "FLEET_STEP=s1"]
         env += ["FLEET_WORKER_SETTINGS=" + str(self.settings), "FLEET_DIR=" + str(fl.fleet_dir())]
         env += ["FLEET_HOST=mac-1", "FLEET_RESULTS=" + str(results)]
+        env += browser_env("ana")
         want = ["new-session", "-d", "-s", "w1", "-c", folder]
         want += [x for kv in env for x in ("-e", kv)]
         want += ["--", self.env["FLEET_CLAUDE"], "--session-id", sid, "-n", "w1"]
@@ -2080,6 +2095,14 @@ class HostTest(FleetCase):
         self.assertEqual([rows[r["id"]]["state"] for r in (slim, full)], ["busy", "busy"])
         self.assertEqual(rows[lost["id"]]["state"], "gone")
         self.assertIn("no profile nope", rows[lost["id"]]["need"])
+
+    def test_a_broken_project_file_never_stops_a_dispatch(self) -> None:
+        self.beat("mac-1")
+        (fl.fleet_dir() / "projects").mkdir(parents=True, exist_ok=True)
+        (fl.fleet_dir() / "projects" / "zz.jsonl").write_bytes(b'{"id": "\xff"}\n')
+        self.put()
+        self.assertEqual(self.runner().returncode, 0)
+        self.assertIn(browser_env("w1")[0], self.starts()[0])
 
     def test_rows_to_another_host_are_left_alone(self) -> None:
         row = self.put(to="host-z")
