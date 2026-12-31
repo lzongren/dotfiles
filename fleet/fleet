@@ -75,6 +75,7 @@ MODEL_NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}(\[1m\])?")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 FULL = "full"
+WORK = "work"
 PANE_FORMAT = "role=#{FLEET_ROLE} project=#{FLEET_PROJECT} #{pane_start_command}"
 # tmux gives the session's FLEET_* to every pane in it, so the start command has to match too.
 SHADE_PANE = re.compile(r"role=(\S*) project=(\S*) (?:(?! --).)+ --(?:session-id|resume) \S+ -n ")
@@ -124,8 +125,8 @@ def hook_state(data: Dict[str, Any], cc: Callable[[], str]) -> Optional[str]:
     event = data.get("hook_event_name") or data.get("type")
     tool = data.get("tool_name")
     if event == "SessionStart":
-        # compact fires mid-turn; startup/resume/clear start idle.
-        return "busy" if data.get("source") == "compact" else "done"
+        # Claude compacts idle sessions as well as mid-turn; startup/resume/clear start idle.
+        return None if data.get("source") == "compact" else "done"
     if event == "agent-turn-complete":
         return "done"
     if event == "UserPromptSubmit":
@@ -476,6 +477,8 @@ def step_change(
             old["at"] = fl.now()
             if fields.get("state", step.get("state")) != step.get("state"):
                 step["at"] = old["at"]
+            if fields.get("session", step.get("session")) != step.get("session"):
+                step.pop("profile", None)
         step.update(fields)
         return fit(old, sid, fields)
 
@@ -596,6 +599,21 @@ def profile_config(profile: Optional[str], settings: Optional[str]) -> Optional[
     if not os.path.isfile(path):
         raise ValueError("no profile {} on this host: {} is missing".format(profile, path))
     return path
+
+
+def default_profile(role: str, resume: Optional[str], settings: Optional[str]) -> str:
+    if role != "worker":
+        return FULL
+    if resume:
+        # Every line, not the fold: a closed step loses its profile there.
+        steps = [s for row in fl.read(fl.projects_path()) for s in row.get("steps") or []]
+        ran = {s["profile"] for s in steps if s.get("session") == resume and s.get("profile")}
+        return ran.pop() if len(ran) == 1 else FULL
+    try:
+        profile_config(WORK, settings)
+    except ValueError:
+        return FULL
+    return WORK
 
 
 def browser_env(name: str, project: Optional[str]) -> Dict[str, str]:
@@ -771,11 +789,13 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         sys.exit("fleet: prompt is over {} bytes (tmux limit)".format(TEXT_MAX))
     to = runner_host(args.host) if args.host else fl.host()
     if to != fl.host():
+        args.profile = args.profile or FULL
         return dispatch_remote(args, to, folder, text)
     if args.name and has_session(args.name):
         sys.exit("fleet: tmux session {} exists".format(args.name))
     if settings:
         settings = os.path.abspath(os.path.expanduser(settings))
+    args.profile = args.profile or default_profile(args.role, args.resume, settings)
     try:
         mcp = profile_config(args.profile, settings)
     except ValueError as exc:
@@ -1679,8 +1699,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--host", help="a host id, or mac; its runner starts the worker")
     p.add_argument("--model", type=model_name, metavar="NAME", help="claude --model; else settings")
     p.add_argument("--effort", choices=EFFORTS, help="claude --effort; else settings")
-    only = "only the MCP servers of mcp-NAME.json beside the settings; full (default): all"
-    p.add_argument("--profile", type=profile_name, default=FULL, metavar="NAME", help=only)
+    only = "only the MCP servers of mcp-NAME.json beside the settings; full: all; default: work"
+    only += " for a new local worker if it has that file, the recorded one on --resume, else full"
+    p.add_argument("--profile", type=profile_name, metavar="NAME", help=only)
     p.set_defaults(fn=cmd_dispatch)
 
     p = sub.add_parser("run-dispatches", help="start the workers other hosts dispatched here")

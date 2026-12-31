@@ -388,7 +388,6 @@ class HookTest(FleetCase):
         cases: List[Tuple[Dict[str, Any], Dict[str, str], str, str]] = [
             ({"hook_event_name": "SessionStart"}, {}, "done", ""),
             ({"hook_event_name": "SessionStart", "source": "resume"}, {}, "done", ""),
-            ({"hook_event_name": "SessionStart", "source": "compact"}, {}, "busy", ""),
             (
                 {"hook_event_name": "UserPromptSubmit", "prompt": "fix it\nnow"},
                 {},
@@ -468,6 +467,16 @@ class HookTest(FleetCase):
         cli = load_script("fleet_cli", "fleet")
         idle = {"hook_event_name": "Notification", "notification_type": "idle_prompt"}
         self.assertIsNone(cli.hook_state(idle, lambda: ""))
+
+    def test_compact_leaves_the_row_alone(self) -> None:
+        for payload, state, need in (
+            ({"hook_event_name": "UserPromptSubmit", "prompt": "fix it"}, "busy", "fix it"),
+            ({"hook_event_name": "Stop", "last_assistant_message": "DONE: x"}, "done", "DONE: x"),
+        ):
+            with self.subTest(state=state):
+                self.hook(payload)
+                row = self.hook({"hook_event_name": "SessionStart", "source": "compact"})
+                self.assertEqual((row["state"], row["need"]), (state, need))
 
     def test_hook_takes_under_a_second(self) -> None:
         payload = json.dumps({"session_id": "s1", "cwd": "/w", "hook_event_name": "Stop"})
@@ -2056,6 +2065,51 @@ class HostTest(FleetCase):
                 self.assertFalse({"--strict-mcp-config", "--mcp-config"} & set(claude))
                 step = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
                 self.assertEqual(step["profile"], "full")
+
+    def started_profile(self, *extra: str) -> Tuple[str, str]:
+        """The MCP file name that claude got ("" for none) and the profile on step s1."""
+        self.ok(*self.dispatch_args("--settings", str(self.settings), *extra))
+        claude = json.loads((self.root / "claude.json").read_text())
+        path = claude[claude.index("--mcp-config") + 1] if "--mcp-config" in claude else ""
+        step = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
+        return os.path.basename(path), step["profile"]
+
+    def test_new_local_worker_defaults_to_the_work_profile(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        self.assertEqual(self.started_profile(), ("", "full"))
+        self.profile_file("work")
+        self.assertEqual(self.started_profile(), ("mcp-work.json", "work"))
+        self.assertEqual(self.started_profile("--profile", "full"), ("", "full"))
+        self.assertEqual(self.started_profile("--role", "plead"), ("", "full"))
+        self.beat("mac-1")
+        self.ok(*self.dispatch_args("--host", "mac-1", "--name", "w"))
+        self.assertEqual(list(fl.read(self.box / "hosta.jsonl"))[-1]["profile"], "full")
+
+    def test_resume_keeps_the_recorded_profile(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["project", "step", "--project", "proj:a", "--id"]
+        self.ok(*step, "s1", "--title", "T")
+        self.profile_file("work")
+        self.assertEqual(self.started_profile("--resume", str(uuid.uuid4())), ("", "full"))
+        self.started_profile()
+        sid = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]["session"]
+        self.ok(*step, "s1", "--state", "done")
+        self.ok("project", "compact", "--id", "proj:a")
+        resume = ["--resume", sid]
+        self.assertEqual(self.started_profile(*resume), ("mcp-work.json", "work"))
+        self.assertEqual(self.started_profile(*resume, "--role", "plead"), ("", "full"))
+        self.assertEqual(self.started_profile(*resume), ("", "full"))
+
+    def test_a_session_set_by_hand_has_no_recorded_profile(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["project", "step", "--project", "proj:a", "--id", "s1"]
+        self.ok(*step, "--title", "T")
+        self.profile_file("work")
+        self.started_profile()
+        other = str(uuid.uuid4())
+        self.ok(*step, "--session", other)
+        self.assertEqual(self.started_profile("--resume", other), ("", "full"))
 
     def test_dispatch_refuses_a_bad_or_missing_profile(self) -> None:
         for name in ("Code", "../code", "-code", "code\n", "a" * 33, ""):

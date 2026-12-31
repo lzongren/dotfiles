@@ -120,8 +120,9 @@ records the model and effort on the step (`''` for the default).
 `--profile NAME` adds `claude --strict-mcp-config --mcp-config <file>`, where the file is
 `mcp-NAME.json` in the folder of the worker settings: the session starts only those MCP servers and
 none from the user scope, a project or a plugin. Hooks, permissions and plugins stay as they are.
-`full` (the default) adds nothing. A profile with no file is refused. `--step` records it; give it
-again on `--resume`.
+`full` adds nothing. A profile with no file is refused. `--step` records it. Without `--profile` a new
+worker on this host gets `work` if `mcp-work.json` is there, `--resume` keeps the recorded profile of
+that session, and all else (a project lead, `--host`, no single record) gets `full`.
 Give `--text` or `--text-file` (at most 10000 bytes, a tmux limit), not both. Links are never cut:
 a project whose links do not fit in one line is refused.
 
