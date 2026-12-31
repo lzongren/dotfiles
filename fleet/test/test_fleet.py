@@ -31,7 +31,7 @@ FLEET = str(HERE / "fleet")
 PROOF = ["--evidence", "a.py:1", "--checked", "read a.py:1, it drops X"]
 
 STUB_TMUX = """#!{python}
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\\n")
 cmd = sys.argv[1]
@@ -47,7 +47,8 @@ if cmd == "show":
 elif cmd == "display":
     print("work:2")
 elif cmd == "display-message":
-    print(json.loads(os.environ.get("STUB_PANES", "{{}}")).get(sys.argv[4], ""))
+    pane = json.loads(os.environ.get("STUB_PANES", "{{}}")).get(sys.argv[4], {{}})
+    print(re.sub(r"#{{(\\w+)}}", lambda m: pane.get(m.group(1), ""), sys.argv[5]))
 elif cmd == "has-session":
     sys.exit(0 if sys.argv[3] in os.environ.get("STUB_HAVE", "").split(",") else 1)
 elif cmd == "new-session":
@@ -1146,23 +1147,22 @@ class ProjectTest(FleetCase):
         self.assertEqual(self.fleet(*step("proj:a", "z"), env=lead).returncode, 0)
         self.assertEqual(tags(), ["z"])
 
-    def pane(self, **env: str) -> int:
-        proc = subprocess.Popen(["sleep", "60"], env=dict(os.environ, **env))
-        self.addCleanup(proc.wait)
-        self.addCleanup(proc.kill)
-        return proc.pid
+    def pane(self, **env: str) -> Dict[str, str]:
+        return dict(env, pane_start_command="claude --session-id {} -n w".format(uuid.uuid4()))
 
     def test_agent_roles_limit_send_dispatch_and_ask(self) -> None:
         panes = {
             "=fleet-lead:1": self.pane(FLEET_ROLE="lead"),
             "=w:1": self.pane(FLEET_ROLE="worker", FLEET_PROJECT="proj:a"),
             "=x:1": self.pane(FLEET_ROLE="worker", FLEET_PROJECT="proj:b"),
+            "=p:1": self.pane(FLEET_ROLE="plead", FLEET_PROJECT="proj:a"),
         }
         os.environ["STUB_PANES"] = json.dumps(panes)
         rows = (
             ("lead", "lead", "", "fleet-lead:1"),
             ("w", "worker", "proj:a", "w:1"),
             ("x", "worker", "proj:b", "x:1"),
+            ("p", "plead", "proj:a", "p:1"),
             ("forged", "worker", "proj:a", "fleet-lead:1"),
         )
         for rid, role, project, link in rows:
@@ -1178,15 +1178,15 @@ class ProjectTest(FleetCase):
             ("w", {"FLEET_ROLE": "worker"}, False),
             ("lead", fam, False),
             ("x", fam, False),
+            ("p", fam, False),
             ("forged", fam, False),
             ("w", fam, True),
             ("lead", lead, False),
             ("forged", lead, False),
             ("x", lead, True),
+            ("p", lead, True),
             ("w", {"FLEET_ROLE": "bogus"}, False),
         ]
-        if not Path("/proc/self/environ").exists():
-            cases = [c for c in cases if c[0] != "forged" and c != ("lead", lead, False)]
         for rid, env, ok in cases:
             with self.subTest(row=rid, env=env):
                 self.assertEqual(self.fleet(*send, rid, env=env).returncode == 0, ok)
@@ -1225,6 +1225,43 @@ class ProjectTest(FleetCase):
             got = self.fleet(*ask, env={"FLEET_ROLE": role})
             self.assertNotEqual(got.returncode, 0, role)
             self.assertIn("not allowed for FLEET_ROLE=" + role, got.stderr)
+
+    def keys_sent(self, pane: Dict[str, str], **mine: str) -> int:
+        cli = load_script("fleet_cli", "fleet")
+        fl.append(fl.outbox_path(), {"id": "r", "role": "worker", "link": "tmux:w:1"})
+        panes = mock.patch.dict(os.environ, STUB_PANES=json.dumps({"=w:1": pane}))
+        before = len(self.tmux_calls())
+        with panes, mock.patch.object(cli, "agent_env", return_value=mine):
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.suppress(SystemExit):
+                cli.main(["send", "--row", "r", "--text", "hi"])
+        return sum(c[0] == "send-keys" for c in self.tmux_calls()[before:])
+
+    def test_send_reaches_a_dispatched_pane_whose_environ_cannot_be_read(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        plead = {"FLEET_ROLE": "plead", "FLEET_PROJECT": "proj:a"}
+        for resume in (None, str(uuid.uuid4())):
+            cli.start_shade("w", str(self.root), str(uuid.uuid4()), {}, None, "do --x", resume)
+            argv = self.tmux_calls()[-1]
+            start = " ".join(argv[argv.index("--") + 1 :])
+            pane = {"FLEET_ROLE": "worker", "FLEET_PROJECT": "proj:a", "pane_start_command": start}
+            for mine in ({"FLEET_ROLE": "lead"}, plead):
+                with self.subTest(resume=resume, mine=mine):
+                    self.assertEqual(self.keys_sent(dict(pane, pane_pid="1"), **mine), 2)
+
+    def test_send_refuses_a_pane_that_dispatch_did_not_start(self) -> None:
+        worker = {"FLEET_ROLE": "worker", "FLEET_PROJECT": "proj:a"}
+        started = "claude --session-id 1 -n w"
+        for pane in (
+            {},
+            {"pane_start_command": started},
+            {"pane_start_command": started, "FLEET_ROLE": "lead"},
+            worker,
+            dict(worker, pane_start_command="claude --resume 1"),
+            dict(worker, pane_start_command="claude --continue 'say {}'".format(started)),
+        ):
+            for mine in ({"FLEET_ROLE": "lead"}, dict(worker, FLEET_ROLE="plead")):
+                with self.subTest(pane=pane, mine=mine):
+                    self.assertEqual(self.keys_sent(pane, **mine), 0)
 
     @unittest.skipUnless(Path("/proc/self/environ").exists(), "needs /proc")
     def test_a_child_cannot_drop_or_forge_its_session_env(self) -> None:

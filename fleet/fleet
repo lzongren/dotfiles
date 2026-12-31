@@ -75,6 +75,9 @@ MODEL_NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}(\[1m\])?")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 FULL = "full"
+PANE_FORMAT = "role=#{FLEET_ROLE} project=#{FLEET_PROJECT} #{pane_start_command}"
+# tmux gives the session's FLEET_* to every pane in it, so the start command has to match too.
+SHADE_PANE = re.compile(r"role=(\S*) project=(\S*) (?:(?! --).)+ --(?:session-id|resume) \S+ -n ")
 
 
 def tmux() -> str:
@@ -1056,14 +1059,13 @@ def link_target(link: str) -> str:
     return ""
 
 
-def pane_env(target: str) -> Optional[Dict[str, str]]:
-    """Start-time environ of the process in the target pane; None where there is no /proc."""
-    if not Path("/proc/self/environ").exists():
-        return None
-    argv = [tmux(), "display-message", "-p", "-t", target, "#{pane_pid}"]
-    out = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    pid = out.stdout.strip()
-    return proc_env(int(pid)) if out.returncode == 0 and pid.isdigit() else {}
+def pane_env(target: str) -> Dict[str, str]:
+    """FLEET_ROLE and FLEET_PROJECT of a pane that start_shade started, else {}."""
+    # Not from /proc: in a user namespace the environ of a process outside it cannot be read.
+    # Only a tmux client can change what tmux says here, and a client can type in any pane anyway.
+    argv = [tmux(), "display-message", "-p", "-t", target, PANE_FORMAT]
+    pane = SHADE_PANE.match(fl.run(argv))
+    return {"FLEET_ROLE": pane.group(1), "FLEET_PROJECT": pane.group(2)} if pane else {}
 
 
 def send_remote(row: fl.Row, text: str, role: str) -> int:
@@ -1089,9 +1091,9 @@ def cmd_send(args: argparse.Namespace) -> int:
         print("fleet: row {} has no tmux link".format(args.row), file=sys.stderr)
         return 1
     # Rows are written by any session, so check the pane itself, not the row's role or link.
-    pane = pane_env(target) if role else None
-    if pane is not None:
-        mine = pane.get("FLEET_PROJECT") == agent_env().get("FLEET_PROJECT")
+    if role:
+        pane = pane_env(target)
+        mine = pane.get("FLEET_PROJECT") == agent_env().get("FLEET_PROJECT", "")
         if role == "plead" and not (pane.get("FLEET_ROLE") == "worker" and mine):
             sys.exit("fleet: a familiar sends only to workers in its own project")
         if pane.get("FLEET_ROLE") not in ("worker", "plead"):
