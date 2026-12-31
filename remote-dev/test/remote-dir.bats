@@ -66,7 +66,7 @@ EOF
 }
 
 @test "workspace: anything but a plain folder name is refused" {
-  for name in "" . .. .hidden -x a/b ../x "a b" a.b build env node_modules; do
+  for name in "" . .. .hidden -x a/b ../x "a b" a.b build env venv node_modules; do
     run devbox_workspace_dir "$CFG" /Users/me/Documents/Work "$name"
     [ "$output" = "" ]
   done

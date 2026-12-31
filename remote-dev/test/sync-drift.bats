@@ -97,7 +97,7 @@ refute_called() { ! grep -q "$@" "$CALLS"; }
   term="$(grep -n 'mutagen sync terminate work' "$CALLS" | cut -d: -f1)"
   create="$(grep -n 'mutagen sync create --name=work' "$CALLS" | cut -d: -f1)"
   [ "$term" -lt "$create" ]
-  grep -q -- "--ignore=build/ --ignore=/build --ignore=env/ $ROOT stub-host:/home/stub/work" "$CALLS"
+  grep -qF -- "--ignore=build/ --ignore=/build --ignore=env/ --ignore=venv/ --ignore=_bazel_*/ --ignore=**/target/release/ --ignore=**/target/debug/ $ROOT stub-host:/home/stub/work" "$CALLS"
   refute_called 'terminate other'
 }
 

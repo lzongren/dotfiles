@@ -102,7 +102,7 @@ From a synced folder's *root*, the name doubles as a project folder:
 `devbox <name>` (or `--cc`/`--codex <name>`) creates `<root>/<name>` on both
 sides when no session of that name is running, then starts the session there.
 Only plain names qualify: a letter or digit, then letters, digits, `-`, `_`,
-and not a folder the sync ignores (`build`, `env`, `node_modules`). An
+and not a folder the sync ignores (`build`, `env`, `venv`, `node_modules`). An
 explicit path (`devbox --cc <name> <path>`) is used as given.
 
 ### Web dashboard: `devbox web`
@@ -560,7 +560,9 @@ then verifies the SSH connection end to end.
 ## Notes
 
 - **Excluded from sync:** VCS internals, `node_modules/`, `build/` (build trees
-  may have machine-specific absolute symlinks), `*.mov`/`*.mp4`, and caches.
+  may have machine-specific absolute symlinks), virtualenvs (`.venv/`, `venv/`,
+  `env/`), Bazel output bases (`_bazel_*/`), Cargo output (`target/release/`,
+  `target/debug/`), `*.mov`/`*.mp4`, and caches.
   Adjust the `DEVBOX_IGNORES` array in `lib.sh`.
 - **Folders synced** are defined by `DEVBOX_SYNCS` in `~/.config/devbox/config`
   (manage with `devbox sync add`/`rm`).

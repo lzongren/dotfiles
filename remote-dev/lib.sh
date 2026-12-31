@@ -29,6 +29,7 @@ DEVBOX_IGNORES=(
   "*.mov" "*.mp4" "*.avi" "*.mkv"
   ".DS_Store" "node_modules/" "__pycache__/" ".venv/" "*.pyc"
   "build/" "/build" "env/"
+  "venv/" "_bazel_*/" "**/target/release/" "**/target/debug/"
 )
 
 # Path to the mutagen binary (PATH, else ~/bin fallback). Empty if missing.
