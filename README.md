@@ -43,6 +43,9 @@ Always-on-top floating widget showing remote devbox session status
 - Click a session row to jump to its Ghostty tab (or open one)
 - Draggable, toggle with Ctrl+Opt+D, refreshes every 30s via `devbox status --raw`
 
+### [fleet](fleet/)
+Every Claude Code and Codex session on every host as one row in a synced folder, mirrored to OmniFocus (see [fleet/README.md](fleet/README.md)).
+
 ### [MarkEdit](markedit/)
 Extensions for the MarkEdit markdown editor.
 - `install.sh` — downloads and installs the latest MarkEdit-preview extension (Mermaid, KaTeX, syntax highlighting)

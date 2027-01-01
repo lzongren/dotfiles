@@ -12,3 +12,6 @@ dist/
 web/node_modules/
 web/dist/
 web/dist-server/
+
+# Python bytecode
+__pycache__/
