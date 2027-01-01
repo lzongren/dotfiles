@@ -74,8 +74,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/../fleet\" hook --agent claude",
-            "timeout": 10
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/../fleet\" hook --agent claude --check-limit 45",
+            "timeout": 60
           }
         ]
       }

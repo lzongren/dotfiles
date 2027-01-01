@@ -39,7 +39,7 @@ hostname. Folder: `FLEET_DIR`, default `~/fleet`.
 
 | command | does |
 |---|---|
-| `fleet hook` | hook JSON on stdin (or Codex notify JSON as argument) to one outbox row |
+| `fleet hook` | hook JSON on stdin (or Codex notify JSON as argument) to one outbox row; asks `proof.py` |
 | `fleet row --id --state` | append a row by hand |
 | `fleet rows`, `fleet inbox` | folded rows of all hosts, folded inbox (`--json`, `--state new`) |
 | `fleet inbox-add` | append to this host's inbox file |
@@ -159,6 +159,27 @@ opened or re-ran and what it showed, <= 300 chars) is missing or bad, or an open
 project has the same question (case, spaces and punctuation ignored); `--replace` asks it again.
 `fleet project step` takes the same two flags, optional. Both are stored on the step and shown
 on the page and in the OmniFocus step note (`evidence: ...`, `checked: ...`).
+
+## Proof of a `DONE:`
+
+Put a program `proof.py` beside the worker settings (`FLEET_WORKER_SETTINGS`) and no crew session is
+done without its yes. Without that file, or without a `FLEET_ROLE`, nothing is checked; but once
+there is a folder `proofs` in `FLEET_DIR`, a crew session closes nothing without that file.
+
+```
+ Stop of a worker or plead ─> fleet hook ─> proof.py stop ─> {"verdict", "n", "reason"}
+   refused, n <= 3: row busy "proof refused (n of 3): ...", the turn goes on with the reason
+   refused, n > 3:  row ask  "UNPROVEN: <last line>"
+   ok, unchecked, free, or no answer in --check-limit seconds: the row as without a check
+ project step --state done ─> proof.py step --project --step [--evidence ...] [--checked]
+ project set --status done ─> proof.py project --project
+   exit 0: written. Any other: nothing is written, exit 3, its stderr says why
+```
+
+`stop` gets the hook JSON on stdin; `n` counts the refusals in a row. A step that is `done` already
+and a new step of the kind `ask` or `wait` are not checked, and a worker closes no step. Keep the
+`timeout` of the Stop hook in `hooks.json` above its `--check-limit`: a hook that runs out of time
+writes no row.
 
 ## Metrics
 
