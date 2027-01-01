@@ -388,7 +388,6 @@ class HookTest(FleetCase):
         cases: List[Tuple[Dict[str, Any], Dict[str, str], str, str]] = [
             ({"hook_event_name": "SessionStart"}, {}, "done", ""),
             ({"hook_event_name": "SessionStart", "source": "resume"}, {}, "done", ""),
-            ({"hook_event_name": "SessionStart", "source": "compact"}, {}, "busy", ""),
             (
                 {"hook_event_name": "UserPromptSubmit", "prompt": "fix it\nnow"},
                 {},
@@ -469,6 +468,22 @@ class HookTest(FleetCase):
         idle = {"hook_event_name": "Notification", "notification_type": "idle_prompt"}
         self.assertIsNone(cli.hook_state(idle, lambda: ""))
 
+    def test_compact_leaves_the_row_alone(self) -> None:
+        for payload, state, need in (
+            ({"hook_event_name": "UserPromptSubmit", "prompt": "fix it"}, "busy", "fix it"),
+            ({"hook_event_name": "Stop", "last_assistant_message": "DONE: x"}, "done", "DONE: x"),
+        ):
+            with self.subTest(state=state):
+                self.hook(payload)
+                row = self.hook({"hook_event_name": "SessionStart", "source": "compact"})
+                self.assertEqual((row["state"], row["need"]), (state, need))
+
+    def test_hook_finds_the_agent_behind_a_shell(self) -> None:
+        argv = ["sh", "-c", '"$0" "$@"; :', sys.executable, FLEET, "hook"]
+        payload = json.dumps({"session_id": "s1", "cwd": "/w", "hook_event_name": "Stop"})
+        subprocess.run(argv, input=payload, text=True, check=True)
+        self.assertEqual(self.rows()["s1"]["pid"], os.getpid())
+
     def test_hook_takes_under_a_second(self) -> None:
         payload = json.dumps({"session_id": "s1", "cwd": "/w", "hook_event_name": "Stop"})
         start = time.monotonic()
@@ -529,6 +544,194 @@ class HookTest(FleetCase):
         self.assertEqual(self.rows(), {})
 
 
+STUB_PROOF = """import json, os, sys, time
+text = sys.stdin.read()
+with open(os.environ["STUB_PROOF_LOG"], "a") as fh:
+    crew = {k: v for k, v in os.environ.items() if k in ("FLEET_ROLE", "FLEET_PROJECT")}
+    fh.write(json.dumps([sys.argv[1:], json.loads(text or "null"), crew]) + "\\n")
+time.sleep(float(os.environ.get("STUB_PROOF_SLEEP", "0")))
+sys.stdout.write(os.environ.get("STUB_PROOF_OUT", ""))
+sys.stderr.write(os.environ.get("STUB_PROOF_ERR", ""))
+sys.exit(int(os.environ.get("STUB_PROOF_EXIT", "0")))
+"""
+
+
+class ProofTest(FleetCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.tool = self.root / "crew" / "proof.py"
+        self.tool.parent.mkdir()
+        self.tool.write_text(STUB_PROOF)
+        self.calls = self.root / "proof.log"
+        self.crew = {
+            "FLEET_ROLE": "worker",
+            "FLEET_PROJECT": "proj:a",
+            "FLEET_WORKER_SETTINGS": str(self.tool.parent / "worker-settings.json"),
+            "STUB_PROOF_LOG": str(self.calls),
+        }
+        self.lead = dict(self.crew, FLEET_ROLE="lead")
+
+    def asked(self) -> List[List[Any]]:
+        if not self.calls.exists():
+            return []
+        found = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.calls.unlink()
+        return found
+
+    def stop(
+        self, said: str, *args: str, event: str = "Stop", line: str = "DONE: x works", **env: str
+    ) -> Tuple[str, fl.Row]:
+        payload = {"session_id": "s1", "cwd": "/w", "hook_event_name": event}
+        payload["last_assistant_message"] = "Did it.\n\n" + line
+        full = dict(self.crew, STUB_PROOF_OUT=said, **env)
+        done = self.fleet("hook", *args, stdin=json.dumps(payload), env=full)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        return done.stdout, self.rows()["s1"]
+
+    def test_three_refusals_send_the_turn_on_and_the_fourth_goes_to_the_lead(self) -> None:
+        why = "`make test`: not run.\nRun it, or end with ASK:"
+        for n in (1, 2, 3):
+            said = json.dumps({"verdict": "refused", "n": n, "reason": why})
+            out, row = self.stop(said, FLEET_ROLE="plead" if n == 2 else "worker")
+            self.assertEqual(json.loads(out), {"decision": "block", "reason": why})
+            need = "proof refused ({} of 3): `make test`: not run.".format(n)
+            self.assertEqual((row["state"], row["need"]), ("busy", need))
+        said = json.dumps({"verdict": "refused", "n": 4, "reason": why})
+        out, row = self.stop(said, line="DONE: " + "x" * 300)
+        self.assertEqual((out, row["state"]), ("", "ask"))
+        self.assertEqual(row["need"], ("UNPROVEN: DONE: " + "x" * 300)[:200])
+        (argv, given, env), *_ = self.asked()
+        self.assertEqual((argv, given["session_id"]), (["stop"], "s1"))
+        self.assertEqual(env, {"FLEET_ROLE": "worker", "FLEET_PROJECT": "proj:a"})
+
+    def test_a_check_that_gives_no_refusal_leaves_the_row_as_it_was(self) -> None:
+        cases = [
+            json.dumps({"verdict": "ok", "n": 0, "reason": ""}),
+            json.dumps({"verdict": "unchecked", "n": 2, "reason": "no transcript"}),
+            json.dumps({"verdict": "refused"}),
+            '["refused"]',
+            "Traceback",
+            "",
+        ]
+        for said in cases:
+            with self.subTest(said=said):
+                out, row = self.stop(said, STUB_PROOF_EXIT="0" if said else "1")
+                self.assertEqual((out, row["state"], row["need"]), ("", "done", "DONE: x works"))
+                self.assertEqual(len(self.asked()), 1)
+
+    def test_a_check_that_hangs_is_ended_before_the_hook_is(self) -> None:
+        start = time.monotonic()
+        said = json.dumps({"verdict": "refused", "n": 1, "reason": "x"})
+        out, row = self.stop(said, "--check-limit", "0.5", STUB_PROOF_SLEEP="30")
+        self.assertEqual((out, row["state"], row["need"]), ("", "done", "DONE: x works"))
+        self.assertLess(time.monotonic() - start, 5)
+        hooks = json.loads((HERE / "claude-plugin/hooks/hooks.json").read_text())["hooks"]
+        limits = {}
+        for event, groups in hooks.items():
+            (hook,) = groups[0]["hooks"]
+            words = hook["command"].partition('/../fleet" ')[2].split()
+            args = load_script("fleet_cli", "fleet").parser().parse_args(words)
+            limits[event] = (args.check_limit, hook["timeout"])
+            self.assertLess(args.check_limit + 2, hook["timeout"], event)
+        self.assertEqual(limits["Stop"], (45, 60))
+
+    def test_only_a_stop_of_a_crew_session_with_the_tool_is_checked(self) -> None:
+        said = json.dumps({"verdict": "refused", "n": 1, "reason": "x"})
+        for given in (
+            {"FLEET_ROLE": ""},
+            {"FLEET_ROLE": "lead"},
+            {"FLEET_WORKER_SETTINGS": ""},
+            {"event": "SessionEnd"},
+        ):
+            with self.subTest(given=given):
+                out, row = self.stop(said, **given)
+                self.assertEqual((out, row["need"]), ("", "DONE: x works"))
+        out, row = self.stop(said, "--agent", "codex")
+        self.assertEqual((out, row["state"]), ("", "done"))
+        self.assertEqual(self.asked(), [])
+        self.tool.unlink()
+        out, row = self.stop(said)
+        self.assertEqual((out, row["state"], row["need"]), ("", "done", "DONE: x works"))
+
+    def steps(self) -> Dict[str, Any]:
+        (project,) = json.loads(self.fleet("projects", "--json").stdout)
+        found = {step["id"]: step["state"] for step in project["steps"]}
+        return dict(found, project=project["status"])
+
+    def test_a_close_needs_the_yes_of_the_check(self) -> None:
+        for argv in (
+            ["set", "--id", "proj:a", "--title", "A"],
+            ["step", "--project", "proj:a", "--id", "s1", "--title", "S"],
+        ):
+            self.assertEqual(self.fleet("project", *argv, env=self.lead).returncode, 0)
+        step = ["project", "step", "--project", "proj:a", "--id"]
+        close = [
+            (step + ["s1", "--kind", "ask", "--state", "done"], ["step", "--step=s1"]),
+            (["project", "set", "--id", "proj:a", "--status", "done"], ["project"]),
+        ]
+        cases = [
+            ({"STUB_PROOF_EXIT": "3", "STUB_PROOF_ERR": "s1 not closed: x"}, "s1 not closed"),
+            ({"STUB_PROOF_EXIT": "1", "STUB_PROOF_ERR": "a\nKeyError: 'x'"}, "failed: KeyError"),
+            ({"STUB_PROOF_EXIT": "1"}, "the check failed"),
+            ({"FLEET_ROLE": "worker"}, "not allowed for FLEET_ROLE=worker"),
+        ]
+        for argv, asked in close:
+            for env, why in cases:
+                with self.subTest(argv=argv, env=env):
+                    got = self.fleet(*argv, env=dict(self.lead, **env))
+                    self.assertEqual(got.returncode, 1 if "FLEET_ROLE" in env else 3)
+                    self.assertIn(why, got.stderr)
+            self.assertEqual(self.steps(), {"s1": "todo", "project": "active"})
+            self.assertEqual({call[0][0] for call in self.asked()}, {asked[0]})
+        proof = ["--evidence", "make -> ok", "--evidence", "a.py:1", "--checked", "-x ran"]
+        self.assertEqual(self.fleet(*close[0][0], *proof, env=self.lead).returncode, 0)
+        self.assertEqual(self.fleet(*close[1][0], env=self.lead).returncode, 0)
+        want = ["step", "--project=proj:a", "--step=s1"]
+        want += ["--evidence=make -> ok", "--evidence=a.py:1", "--checked=-x ran"]
+        calls = [call[0] for call in self.asked()]
+        self.assertEqual(calls, [want, ["project", "--project=proj:a"]])
+        self.assertEqual(self.steps(), {"s1": "done", "project": "done"})
+
+    def test_a_check_that_hangs_at_a_close_says_to_try_again(self) -> None:
+        cli, said = load_script("fleet_cli", "fleet"), io.StringIO()
+        env = dict(self.lead, STUB_PROOF_SLEEP="30")
+        with mock.patch.multiple(cli, CLOSE_LIMIT_S=0.5, agent_env=lambda: env):
+            with contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as end:
+                cli.check_close(["step"])
+        self.assertEqual(end.exception.code, 3)
+        self.assertIn("TimeoutExpired; try again in some minutes", said.getvalue())
+
+    def test_what_closes_no_work_is_not_checked(self) -> None:
+        self.assertEqual(
+            self.fleet("project", "set", "--id", "proj:a", "--title", "A").returncode, 0
+        )
+        step = ["project", "step", "--project", "proj:a", "--id"]
+        no = dict(self.lead, STUB_PROOF_EXIT="3", STUB_PROOF_ERR="no")
+        free: List[Tuple[List[str], Dict[str, str]]] = [
+            (step + ["s1", "--title", "S", "--state", "done"], dict(no, FLEET_ROLE="")),
+            (step + ["s1", "--state", "done", "--need", "new text"], no),
+            (step + ["q", "--title", "Q", "--kind", "ask", "--state", "done"], no),
+            (step + ["s2", "--title", "S", "--state", "dropped"], no),
+            (["project", "set", "--id", "proj:a", "--status", "done"], dict(no, FLEET_ROLE="")),
+            (["project", "set", "--id", "proj:a", "--status", "dropped"], no),
+        ]
+        for argv, env in free:
+            with self.subTest(argv=argv):
+                got = self.fleet(*argv, env=env)
+                self.assertEqual((got.returncode, got.stderr), (0, ""))
+        self.assertEqual(self.asked(), [])
+        born = self.fleet(*step, "s3", "--title", "S", "--state", "done", env=no)
+        self.assertEqual((born.returncode, born.stderr), (3, "no\n"))
+        self.tool.unlink()
+        close = [*step, "s3", "--title", "S", "--state", "done"]
+        self.assertEqual(self.fleet(*close, env=no).returncode, 0)
+        (self.root / "fleet/proofs").mkdir(parents=True)
+        end = ["project", "set", "--id", "proj:a", "--status", "done"]
+        for argv in ([*step, "s4", "--title", "S", "--state", "done"], end):
+            self.assertEqual(self.fleet(*argv, env=no).returncode, 3)
+            self.assertEqual(self.fleet(*argv, env=dict(no, FLEET_ROLE="")).returncode, 0)
+
+
 class CommandTest(FleetCase):
     def test_row_rows_and_inbox(self) -> None:
         self.assertEqual(self.fleet("row", "--id", "x", "--state", "ask").returncode, 0)
@@ -557,6 +760,35 @@ class CommandTest(FleetCase):
         self.assertEqual(
             states, {"dead": "gone", "live": "busy", "reused": "gone", "nopid": "busy"}
         )
+
+    def test_reap_asks_ps_once_for_all_rows(self) -> None:
+        cli, path, me = load_script("fleet_cli", "fleet"), fl.outbox_path(), os.getpid()
+        start, other = "Fri Jan  1 00:00:01 2027", "Fri Jan  1 00:00:02 2027"
+        for rid, pid in (("mine", me), ("init", 1)):
+            fl.append(path, {"id": rid, "state": "busy", "pid": pid, "start": start})
+        for answer, gone in (
+            ("", []),
+            ("{} {}    \n    1 {}".format(me, start, other), ["init"]),
+            ("1 " + other, ["init", "mine"]),
+        ):
+            with self.subTest(answer=answer):
+                with mock.patch.object(fl, "run", return_value=answer) as run:
+                    self.assertEqual(cli.main(["reap"]), 0)
+                self.assertEqual([c[0][0][0] for c in run.call_args_list], ["ps"])
+                self.assertEqual([k for k, r in self.rows().items() if r["state"] == "gone"], gone)
+
+    def test_reap_leaves_a_session_that_starts_while_ps_runs(self) -> None:
+        cli, path = load_script("fleet_cli", "fleet"), fl.outbox_path()
+        start = "Fri Jan  1 00:00:01 2027"
+        fl.append(path, {"id": "old", "state": "busy", "pid": 1, "start": start})
+
+        def ps(argv: List[str]) -> str:
+            fl.append(path, {"id": "new", "state": "busy", "pid": os.getpid()})
+            return "1 " + start
+
+        with mock.patch.object(fl, "run", ps):
+            self.assertEqual(cli.main(["reap"]), 0)
+        self.assertEqual(self.rows()["new"]["state"], "busy")
 
     def test_dispatch_starts_unique_tmux_session(self) -> None:
         mac = fl.fleet_dir() / "inbox" / "mac.jsonl"
@@ -2057,6 +2289,51 @@ class HostTest(FleetCase):
                 step = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
                 self.assertEqual(step["profile"], "full")
 
+    def started_profile(self, *extra: str) -> Tuple[str, str]:
+        """The MCP file name that claude got ("" for none) and the profile on step s1."""
+        self.ok(*self.dispatch_args("--settings", str(self.settings), *extra))
+        claude = json.loads((self.root / "claude.json").read_text())
+        path = claude[claude.index("--mcp-config") + 1] if "--mcp-config" in claude else ""
+        step = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]
+        return os.path.basename(path), step["profile"]
+
+    def test_new_local_worker_defaults_to_the_work_profile(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        self.ok("project", "step", "--project", "proj:a", "--id", "s1", "--title", "T")
+        self.assertEqual(self.started_profile(), ("", "full"))
+        self.profile_file("work")
+        self.assertEqual(self.started_profile(), ("mcp-work.json", "work"))
+        self.assertEqual(self.started_profile("--profile", "full"), ("", "full"))
+        self.assertEqual(self.started_profile("--role", "plead"), ("", "full"))
+        self.beat("mac-1")
+        self.ok(*self.dispatch_args("--host", "mac-1", "--name", "w"))
+        self.assertEqual(list(fl.read(self.box / "hosta.jsonl"))[-1]["profile"], "full")
+
+    def test_resume_keeps_the_recorded_profile(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["project", "step", "--project", "proj:a", "--id"]
+        self.ok(*step, "s1", "--title", "T")
+        self.profile_file("work")
+        self.assertEqual(self.started_profile("--resume", str(uuid.uuid4())), ("", "full"))
+        self.started_profile()
+        sid = fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0]["session"]
+        self.ok(*step, "s1", "--state", "done")
+        self.ok("project", "compact", "--id", "proj:a")
+        resume = ["--resume", sid]
+        self.assertEqual(self.started_profile(*resume), ("mcp-work.json", "work"))
+        self.assertEqual(self.started_profile(*resume, "--role", "plead"), ("", "full"))
+        self.assertEqual(self.started_profile(*resume), ("", "full"))
+
+    def test_a_session_set_by_hand_has_no_recorded_profile(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["project", "step", "--project", "proj:a", "--id", "s1"]
+        self.ok(*step, "--title", "T")
+        self.profile_file("work")
+        self.started_profile()
+        other = str(uuid.uuid4())
+        self.ok(*step, "--session", other)
+        self.assertEqual(self.started_profile("--resume", other), ("", "full"))
+
     def test_dispatch_refuses_a_bad_or_missing_profile(self) -> None:
         for name in ("Code", "../code", "-code", "code\n", "a" * 33, ""):
             with self.subTest(name=name):
@@ -2302,10 +2579,16 @@ class HostTest(FleetCase):
             for name in files:
                 fl.write_file(sub / name, b"{}\n")
             os.utime(str(sub / "agent-old.jsonl"), (old, old))
-        self.assertEqual(self.runner().returncode, 0)
+            fl.write_file(sub.parent.with_suffix(".jsonl"), b"{}\n")
+        cli = load_script("fleet_cli", "fleet")
+        os.environ["FLEET_HOST"] = "mac-1"
+        with mock.patch.object(Path, "glob", autospec=True, side_effect=Path.glob) as glob:
+            self.assertEqual(cli.main(["run-dispatches", "--settings", str(self.settings)]), 0)
+        walks = [c[0][1] for c in glob.call_args_list if c[0][0].name == "projects"]
+        self.assertEqual(walks, list(cli.SESSION_GLOBS))
         beat = json.loads((fl.fleet_dir() / "hosts" / "mac-1.json").read_text())
         self.assertEqual(beat["subagents"], {"total": 2, "by_session": {live: 2}})
-        self.assertEqual(beat["sessions"]["fresh"], {s: [0, 1, 1] for s in (live, gone, codex)})
+        self.assertEqual(beat["sessions"]["fresh"], {s: [1, 1, 1] for s in (live, gone, codex)})
         self.assertEqual(len(beat["sessions"]["buckets"]["series"]), 288)
 
     def test_runner_sessions_bucket_every_transcript_once_per_5_minutes(self) -> None:

@@ -229,7 +229,13 @@ def proc_start(pid: int) -> str:
     return run(["ps", "-o", "lstart=", "-p", str(pid)])
 
 
-def alive(pid: int, start: str = "") -> bool:
+def proc_starts() -> Dict[str, str]:
+    out = run(["ps", "-A", "-o", "pid=", "-o", "lstart="])
+    pairs = (line.lstrip().partition(" ") for line in out.splitlines())
+    return {pid: start.strip() for pid, _, start in pairs}
+
+
+def alive(pid: int, start: str, starts: Dict[str, str]) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -238,7 +244,10 @@ def alive(pid: int, start: str = "") -> bool:
         pass
     except (OSError, OverflowError):
         return False
-    seen = proc_start(pid) if start else ""
+    # Linux kill() also takes the id of a thread; ps -A lists processes only.
+    if starts and str(pid) not in starts:
+        return False
+    seen = starts.get(str(pid), "") if start else ""
     return not seen or seen == start
 
 

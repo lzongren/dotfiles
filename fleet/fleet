@@ -36,6 +36,11 @@ MAX_LINKS = 10
 TEXT_MAX = 10000
 ITEM_MAX = 200
 TMUX_TIMEOUT = 10.0
+# For a session that still has a Stop hook of 10 s; hooks.json gives a longer --check-limit.
+CHECK_LIMIT_S = 7.0
+# A Bash call of an agent ends after 120 s.
+CLOSE_LIMIT_S = 100.0
+REFUSALS = 3
 RUNNER_FRESH_MIN = 10
 DISPATCH_TTL_S = 3600
 SUBAGENT_FRESH_S = 120
@@ -75,6 +80,7 @@ MODEL_NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}(\[1m\])?")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 FULL = "full"
+WORK = "work"
 PANE_FORMAT = "role=#{FLEET_ROLE} project=#{FLEET_PROJECT} #{pane_start_command}"
 # tmux gives the session's FLEET_* to every pane in it, so the start command has to match too.
 SHADE_PANE = re.compile(r"role=(\S*) project=(\S*) (?:(?! --).)+ --(?:session-id|resume) \S+ -n ")
@@ -113,7 +119,7 @@ def pane_link() -> str:
 def agent_pid() -> int:
     pid = os.getppid()
     for _ in range(3):
-        parts = fl.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)]).split(None, 1)
+        parts = fl.run(["ps", "-o", "ppid=", "-o", "comm=", "-p", str(pid)]).split(None, 1)
         if len(parts) < 2 or os.path.basename(parts[1]) not in SHELLS:
             break
         pid = int(parts[0])
@@ -124,8 +130,8 @@ def hook_state(data: Dict[str, Any], cc: Callable[[], str]) -> Optional[str]:
     event = data.get("hook_event_name") or data.get("type")
     tool = data.get("tool_name")
     if event == "SessionStart":
-        # compact fires mid-turn; startup/resume/clear start idle.
-        return "busy" if data.get("source") == "compact" else "done"
+        # Claude compacts idle sessions as well as mid-turn; startup/resume/clear start idle.
+        return None if data.get("source") == "compact" else "done"
     if event == "agent-turn-complete":
         return "done"
     if event == "UserPromptSubmit":
@@ -196,6 +202,44 @@ def hook_row(data: Dict[str, Any], agent: str, cc: Callable[[], str]) -> Optiona
     }
 
 
+def proof_tool(mine: Dict[str, str]) -> Optional[str]:
+    """proof.py beside the worker settings of a crew session; None: nothing is checked."""
+    settings = mine.get("FLEET_WORKER_SETTINGS")
+    if not settings or not mine.get("FLEET_ROLE"):
+        return None
+    tool = os.path.join(os.path.dirname(os.path.realpath(settings)), "proof.py")
+    return tool if os.path.isfile(tool) else None
+
+
+def run_proof(
+    tool: str, mine: Dict[str, str], argv: List[str], limit: float, text: str = ""
+) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(
+        [sys.executable, "-I", tool] + argv,
+        input=text,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=limit,
+        env=dict(os.environ, **mine),
+        encoding="utf-8",
+    )
+
+
+def refused(data: Dict[str, Any], agent: str, limit: float) -> Optional[Tuple[int, str]]:
+    """The refusals in a row and the reason when proof.py refuses the last line of this turn."""
+    mine = agent_env()
+    tool = proof_tool(mine)
+    if data.get("hook_event_name") != "Stop" or agent != "claude" or tool is None:
+        return None
+    if mine["FLEET_ROLE"] not in ("worker", "plead"):
+        return None
+    try:
+        said = json.loads(run_proof(tool, mine, ["stop"], limit, json.dumps(data)).stdout)
+        return (int(said["n"]), str(said["reason"])) if said["verdict"] == "refused" else None
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
 def cmd_hook(args: argparse.Namespace) -> int:
     try:
         if args.payload:
@@ -204,9 +248,21 @@ def cmd_hook(args: argparse.Namespace) -> int:
         else:
             data = json.loads(sys.stdin.read() or "{}")
             agent = args.agent or ("codex" if "turn_id" in data else "claude")
+        # The check first: a second hook would leave a row that says DONE for a refused line.
+        no = refused(data, agent, args.check_limit)
         row = hook_row(data, agent, window_cc)
-        if row is not None:
-            fl.append(fl.outbox_path(), row)
+        if row is None:
+            return 0
+        block: Optional[str] = None
+        if no is not None and no[0] <= REFUSALS:
+            block = no[1]
+            need = "proof refused ({} of {}): {}".format(no[0], REFUSALS, block)
+            row.update(state="busy", need=one_line(need))
+        elif no is not None:
+            row.update(state="ask", need=one_line("UNPROVEN: " + row["need"]))
+        fl.append(fl.outbox_path(), row)
+        if block is not None:
+            print(json.dumps({"decision": "block", "reason": block}))
     except Exception:
         pass
     return 0
@@ -412,7 +468,34 @@ def checked_tags(old: List[str], tags: List[str], project: Optional[str] = None)
     return tags + [t for t in old if t.startswith("allow/") and t not in tags]
 
 
+def check_close(argv: List[str]) -> None:
+    """Exit 3 when proof.py does not let a crew session close this step or project."""
+    mine = agent_env()
+    tool = proof_tool(mine)
+    if tool is None:
+        if mine.get("FLEET_ROLE") and (fl.fleet_dir() / "proofs").is_dir():
+            print("fleet: not closed: no proof.py beside the worker settings", file=sys.stderr)
+            sys.exit(3)
+        return
+    role_may("a step or project set done", ("lead", "plead"))
+    try:
+        done = run_proof(tool, mine, argv, CLOSE_LIMIT_S)
+        if done.returncode == 0:
+            return
+        why = done.stderr.strip()
+        if done.returncode != 3:
+            why = "fleet: not closed, the check failed: " + (why.splitlines() or [""])[-1][:200]
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        why = "fleet: not closed, the check did not run: {}; try again in some minutes"
+        why = why.format(type(exc).__name__)
+    print(why, file=sys.stderr)
+    sys.exit(3)
+
+
 def cmd_project_set(args: argparse.Namespace) -> int:
+    if args.status == "done":
+        check_close(["project", "--project=" + args.id])
+
     def change(old: Optional[fl.Row]) -> fl.Row:
         if old is None and args.title is None:
             sys.exit("fleet: new project {} needs --title".format(args.id))
@@ -476,6 +559,8 @@ def step_change(
             old["at"] = fl.now()
             if fields.get("state", step.get("state")) != step.get("state"):
                 step["at"] = old["at"]
+            if fields.get("session", step.get("session")) != step.get("session"):
+                step.pop("profile", None)
         step.update(fields)
         return fit(old, sid, fields)
 
@@ -507,6 +592,19 @@ def remote_busy(project: str, step_id: str, session: str) -> None:
         )
 
 
+def close_step(project: str, step_id: str, fields: fl.Row) -> None:
+    """Exit unless this write may set the step `done`; one that is done only gets new texts."""
+    proj = fl.fold(fl.read(fl.projects_path())).get(project) or {}
+    step = next((s for s in proj.get("steps") or [] if s.get("id") == step_id), None)
+    # The kind of a known step is for proof.py: a write that changes it frees no work step.
+    if step.get("state") == "done" if step else fields.get("kind") in ("ask", "wait"):
+        return
+    argv = ["step", "--project=" + project, "--step=" + step_id]
+    argv += ["--evidence=" + text for text in fields.get("evidence") or []]
+    argv += ["--checked=" + fields["checked"]] if "checked" in fields else []
+    check_close(argv)
+
+
 def cmd_project_step(args: argparse.Namespace) -> int:
     fields = {k: getattr(args, k) for k in STEP_FIELDS}
     fields = {k: v for k, v in fields.items() if v is not None}
@@ -515,6 +613,8 @@ def cmd_project_step(args: argparse.Namespace) -> int:
     fields.update(proof(args.evidence, args.checked))
     if fields.get("state") == "busy" and agent_env().get("FLEET_ROLE"):
         crew_busy(args.project, args.id, fields.get("session"), fields.get("kind"))
+    if fields.get("state") == "done":
+        close_step(args.project, args.id, fields)
     change = step_change(args.project, args.id, fields, args.tag)
     fl.update(fl.projects_path(), args.project, change)
     return 0
@@ -596,6 +696,21 @@ def profile_config(profile: Optional[str], settings: Optional[str]) -> Optional[
     if not os.path.isfile(path):
         raise ValueError("no profile {} on this host: {} is missing".format(profile, path))
     return path
+
+
+def default_profile(role: str, resume: Optional[str], settings: Optional[str]) -> str:
+    if role != "worker":
+        return FULL
+    if resume:
+        # Every line, not the fold: a closed step loses its profile there.
+        steps = [s for row in fl.read(fl.projects_path()) for s in row.get("steps") or []]
+        ran = {s["profile"] for s in steps if s.get("session") == resume and s.get("profile")}
+        return ran.pop() if len(ran) == 1 else FULL
+    try:
+        profile_config(WORK, settings)
+    except ValueError:
+        return FULL
+    return WORK
 
 
 def browser_env(name: str, project: Optional[str]) -> Dict[str, str]:
@@ -771,11 +886,13 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         sys.exit("fleet: prompt is over {} bytes (tmux limit)".format(TEXT_MAX))
     to = runner_host(args.host) if args.host else fl.host()
     if to != fl.host():
+        args.profile = args.profile or FULL
         return dispatch_remote(args, to, folder, text)
     if args.name and has_session(args.name):
         sys.exit("fleet: tmux session {} exists".format(args.name))
     if settings:
         settings = os.path.abspath(os.path.expanduser(settings))
+    args.profile = args.profile or default_profile(args.role, args.resume, settings)
     try:
         mcp = profile_config(args.profile, settings)
     except ValueError as exc:
@@ -970,23 +1087,13 @@ def run_row(
     runner_row(row, "busy", "dispatched from {}".format(stem), "tmux:" + name, folder)
 
 
-def subagents(rows: Dict[str, fl.Row], at: float) -> Dict[str, Any]:
+def subagents(rows: Dict[str, fl.Row], fresh: Dict[str, List[int]]) -> Dict[str, Any]:
     """Sub-agent transcripts written in the last SUBAGENT_FRESH_S, per live claude row."""
-    projects = Path.home() / ".claude" / "projects"
     by: Dict[str, int] = {}
     for sid, row in rows.items():
         if row.get("state") == "gone" or row.get("agent") == "codex":
             continue
-        # The id is a glob pattern below: a synced row must not widen it.
-        if not re.fullmatch(r"[0-9A-Za-z-]+", sid):
-            continue
-        n = 0
-        for pattern in ("*/{}/subagents/agent-*.jsonl", "*/{}/subagents/workflows/*/agent-*.jsonl"):
-            for path in projects.glob(pattern.format(sid)):
-                try:
-                    n += at - path.stat().st_mtime <= SUBAGENT_FRESH_S
-                except OSError:
-                    pass
+        n = sum(fresh.get(sid, [])[1:])
         if n:
             by[sid] = n
     return {"total": sum(by.values()), "by_session": by}
@@ -1051,9 +1158,9 @@ def cmd_run_dispatches(args: argparse.Namespace) -> int:
         return 1
     me = fl.host()
     beat = {"v": 1, "id": me, "os": sys.platform, "at": fl.now()}
-    at = time.time()
-    beat["subagents"] = subagents(fl.fold(fl.read(fl.outbox_path())), at)
-    beat["sessions"] = sessions(at)
+    counted = sessions(time.time())
+    beat["subagents"] = subagents(fl.fold(fl.read(fl.outbox_path())), counted["fresh"])
+    beat["sessions"] = counted
     fl.write_file(fl.fleet_dir() / "hosts" / (me + ".json"), json.dumps(beat).encode() + b"\n")
     state = fl.state_dir() / "dispatch-taken.jsonl"
     with fl.Locked(fl.state_dir() / "runner"):
@@ -1122,9 +1229,11 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 def cmd_reap(args: argparse.Namespace) -> int:
     path = fl.outbox_path()
-    for row in list(fl.fold(fl.read(path)).values()):
-        pid = int(row.get("pid") or 0)
-        if row.get("state") != "gone" and pid > 0 and not fl.alive(pid, str(row.get("start", ""))):
+    rows = list(fl.fold(fl.read(path)).values())
+    starts = fl.proc_starts()
+    for row in rows:
+        pid, start = int(row.get("pid") or 0), str(row.get("start", ""))
+        if row.get("state") != "gone" and pid > 0 and not fl.alive(pid, start, starts):
             row.update(state="gone", at=fl.now())
             fl.append(path, row)
     return 0
@@ -1643,6 +1752,8 @@ def parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("hook", help="write a row from Claude/Codex hook JSON on stdin")
     p.add_argument("--agent", choices=["claude", "codex"])
+    limit = "seconds for the proof check at Stop; less than the timeout of the hook"
+    p.add_argument("--check-limit", type=float, default=CHECK_LIMIT_S, help=limit)
     p.add_argument("payload", nargs="?", help="Codex notify JSON")
     p.set_defaults(fn=cmd_hook)
 
@@ -1679,8 +1790,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--host", help="a host id, or mac; its runner starts the worker")
     p.add_argument("--model", type=model_name, metavar="NAME", help="claude --model; else settings")
     p.add_argument("--effort", choices=EFFORTS, help="claude --effort; else settings")
-    only = "only the MCP servers of mcp-NAME.json beside the settings; full (default): all"
-    p.add_argument("--profile", type=profile_name, default=FULL, metavar="NAME", help=only)
+    only = "only the MCP servers of mcp-NAME.json beside the settings; full: all; default: work"
+    only += " for a new local worker if it has that file, the recorded one on --resume, else full"
+    p.add_argument("--profile", type=profile_name, metavar="NAME", help=only)
     p.set_defaults(fn=cmd_dispatch)
 
     p = sub.add_parser("run-dispatches", help="start the workers other hosts dispatched here")
