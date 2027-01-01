@@ -114,7 +114,7 @@ def pane_link() -> str:
 def agent_pid() -> int:
     pid = os.getppid()
     for _ in range(3):
-        parts = fl.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)]).split(None, 1)
+        parts = fl.run(["ps", "-o", "ppid=", "-o", "comm=", "-p", str(pid)]).split(None, 1)
         if len(parts) < 2 or os.path.basename(parts[1]) not in SHELLS:
             break
         pid = int(parts[0])
@@ -1142,9 +1142,11 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 def cmd_reap(args: argparse.Namespace) -> int:
     path = fl.outbox_path()
-    for row in list(fl.fold(fl.read(path)).values()):
-        pid = int(row.get("pid") or 0)
-        if row.get("state") != "gone" and pid > 0 and not fl.alive(pid, str(row.get("start", ""))):
+    rows = list(fl.fold(fl.read(path)).values())
+    starts = fl.proc_starts()
+    for row in rows:
+        pid, start = int(row.get("pid") or 0), str(row.get("start", ""))
+        if row.get("state") != "gone" and pid > 0 and not fl.alive(pid, start, starts):
             row.update(state="gone", at=fl.now())
             fl.append(path, row)
     return 0

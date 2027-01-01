@@ -478,6 +478,12 @@ class HookTest(FleetCase):
                 row = self.hook({"hook_event_name": "SessionStart", "source": "compact"})
                 self.assertEqual((row["state"], row["need"]), (state, need))
 
+    def test_hook_finds_the_agent_behind_a_shell(self) -> None:
+        argv = ["sh", "-c", '"$0" "$@"; :', sys.executable, FLEET, "hook"]
+        payload = json.dumps({"session_id": "s1", "cwd": "/w", "hook_event_name": "Stop"})
+        subprocess.run(argv, input=payload, text=True, check=True)
+        self.assertEqual(self.rows()["s1"]["pid"], os.getpid())
+
     def test_hook_takes_under_a_second(self) -> None:
         payload = json.dumps({"session_id": "s1", "cwd": "/w", "hook_event_name": "Stop"})
         start = time.monotonic()
@@ -566,6 +572,35 @@ class CommandTest(FleetCase):
         self.assertEqual(
             states, {"dead": "gone", "live": "busy", "reused": "gone", "nopid": "busy"}
         )
+
+    def test_reap_asks_ps_once_for_all_rows(self) -> None:
+        cli, path, me = load_script("fleet_cli", "fleet"), fl.outbox_path(), os.getpid()
+        start, other = "Fri Jan  1 00:00:01 2027", "Fri Jan  1 00:00:02 2027"
+        for rid, pid in (("mine", me), ("init", 1)):
+            fl.append(path, {"id": rid, "state": "busy", "pid": pid, "start": start})
+        for answer, gone in (
+            ("", []),
+            ("{} {}    \n    1 {}".format(me, start, other), ["init"]),
+            ("1 " + other, ["init", "mine"]),
+        ):
+            with self.subTest(answer=answer):
+                with mock.patch.object(fl, "run", return_value=answer) as run:
+                    self.assertEqual(cli.main(["reap"]), 0)
+                self.assertEqual([c[0][0][0] for c in run.call_args_list], ["ps"])
+                self.assertEqual([k for k, r in self.rows().items() if r["state"] == "gone"], gone)
+
+    def test_reap_leaves_a_session_that_starts_while_ps_runs(self) -> None:
+        cli, path = load_script("fleet_cli", "fleet"), fl.outbox_path()
+        start = "Fri Jan  1 00:00:01 2027"
+        fl.append(path, {"id": "old", "state": "busy", "pid": 1, "start": start})
+
+        def ps(argv: List[str]) -> str:
+            fl.append(path, {"id": "new", "state": "busy", "pid": os.getpid()})
+            return "1 " + start
+
+        with mock.patch.object(fl, "run", ps):
+            self.assertEqual(cli.main(["reap"]), 0)
+        self.assertEqual(self.rows()["new"]["state"], "busy")
 
     def test_dispatch_starts_unique_tmux_session(self) -> None:
         mac = fl.fleet_dir() / "inbox" / "mac.jsonl"
