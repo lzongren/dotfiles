@@ -2391,10 +2391,16 @@ class HostTest(FleetCase):
             for name in files:
                 fl.write_file(sub / name, b"{}\n")
             os.utime(str(sub / "agent-old.jsonl"), (old, old))
-        self.assertEqual(self.runner().returncode, 0)
+            fl.write_file(sub.parent.with_suffix(".jsonl"), b"{}\n")
+        cli = load_script("fleet_cli", "fleet")
+        os.environ["FLEET_HOST"] = "mac-1"
+        with mock.patch.object(Path, "glob", autospec=True, side_effect=Path.glob) as glob:
+            self.assertEqual(cli.main(["run-dispatches", "--settings", str(self.settings)]), 0)
+        walks = [c[0][1] for c in glob.call_args_list if c[0][0].name == "projects"]
+        self.assertEqual(walks, list(cli.SESSION_GLOBS))
         beat = json.loads((fl.fleet_dir() / "hosts" / "mac-1.json").read_text())
         self.assertEqual(beat["subagents"], {"total": 2, "by_session": {live: 2}})
-        self.assertEqual(beat["sessions"]["fresh"], {s: [0, 1, 1] for s in (live, gone, codex)})
+        self.assertEqual(beat["sessions"]["fresh"], {s: [1, 1, 1] for s in (live, gone, codex)})
         self.assertEqual(len(beat["sessions"]["buckets"]["series"]), 288)
 
     def test_runner_sessions_bucket_every_transcript_once_per_5_minutes(self) -> None:
