@@ -42,6 +42,11 @@ CHECK_LIMIT_S = 7.0
 CLOSE_LIMIT_S = 100.0
 REFUSALS = 3
 RUNNER_FRESH_MIN = 10
+LOAD_FRESH_MIN = 5
+SIGNIN_MAX_MIN = 12 * 60
+# A new worker shows in no load yet: count it as this much for PLACED_S.
+WORKER_LOAD = 3
+PLACED_S = 300
 DISPATCH_TTL_S = 3600
 SUBAGENT_FRESH_S = 120
 SESSION_STEP_S = 300
@@ -53,7 +58,7 @@ SESSION_GLOBS = (
 )
 SET_FIELDS = ("title", "folder", "status", "note", "flagged", "due", "defer", "phase", "owner")
 STEP_FIELDS = ("title", "state", "due", "need", "kind", "session", "rec", "answer", "waiting_on")
-STEP_TEXT = ("need", "rec", "answer", "checked")
+STEP_TEXT = ("need", "rec", "answer", "checked", "why")
 CLOSED = ("done", "dropped")
 BARE_KEYS = ("id", "title", "state", "kind", "at")
 # metrics compares the session with the next dispatch; --resume checks the folder.
@@ -365,9 +370,12 @@ def fit(project: fl.Row, sid: Optional[str] = None, fields: Iterable[str] = ()) 
     """Fit in one line after a write of `fields` on step sid, or on the project (sid None)."""
     project["note"] = str(project.get("note", ""))[:NOTE_MAX]
     # No earlier line has what this call wrote, so its step stays and its texts are cut last.
-    for keys in (SLIM_KEYS, BARE_KEYS):
+    for keys in (SLIM_KEYS + ("host", "why"), SLIM_KEYS, BARE_KEYS):
         if size(project) >= fl.MAX_LINE:
             slim(project, sid, keys)
+            for step in project["steps"] if "why" not in keys else []:
+                if step.get("id") != sid:
+                    step.pop("why", None)
     old: List[Tuple[Any, Any]] = []
     new: List[Tuple[Any, Any]] = []
     (new if sid is None and "note" in fields else old).append((project, "note"))
@@ -561,6 +569,7 @@ def step_change(
                 step["at"] = old["at"]
             if fields.get("session", step.get("session")) != step.get("session"):
                 step.pop("profile", None)
+                step.pop("why", None)
         step.update(fields)
         return fit(old, sid, fields)
 
@@ -686,6 +695,12 @@ def shade_env(
     return env
 
 
+def results_env(sid: str) -> Dict[str, str]:
+    results = fl.fleet_dir() / "results" / sid
+    results.mkdir(parents=True, exist_ok=True)
+    return {"FLEET_RESULTS": str(results)}
+
+
 def profile_config(profile: Optional[str], settings: Optional[str]) -> Optional[str]:
     """mcp-<profile>.json beside the worker settings; None for the full profile."""
     if not profile or profile == FULL:
@@ -768,7 +783,7 @@ def heartbeats() -> Dict[str, fl.Row]:
     for path in sorted((fl.fleet_dir() / "hosts").glob("*.json")):
         try:
             beat = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         if isinstance(beat, dict) and beat.get("id") == path.stem:
             out[path.stem] = beat
@@ -778,6 +793,162 @@ def heartbeats() -> Dict[str, fl.Row]:
 def runner_age(beat: Optional[fl.Row]) -> Optional[float]:
     at = stamp((beat or {}).get("at"))
     return (datetime.utcnow() - at).total_seconds() / 60 if at else None
+
+
+def host_load() -> Dict[str, Any]:
+    return {"load": round(os.getloadavg()[0], 2), "cores": os.cpu_count() or 1}
+
+
+def core_load(beat: fl.Row, new: int) -> Optional[float]:
+    """The load of a core with `new` more workers; None when the beat has no usable load."""
+    load, cores = beat.get("load"), beat.get("cores")
+    # Any host can write a beat, and json.loads takes NaN, which every comparison says no to.
+    if type(load) not in (int, float) or type(cores) is not int:
+        return None
+    usable = 0 <= load < 1e6 and 1 <= cores <= 4096
+    return (load + WORKER_LOAD * new) / cores if usable else None
+
+
+def least_busy(
+    hosts: List[str], new: List[str], rows: Dict[str, fl.Row], alone: str
+) -> Tuple[str, str]:
+    """The least busy of the hosts that are online and signed in, or ""; and why."""
+    me = fl.host()
+    beats = dict(heartbeats(), **{me: dict(host_load(), at=fl.now())})
+    limit = LOAD_FRESH_MIN if len(hosts) > 1 else RUNNER_FRESH_MIN
+    loads: Dict[str, float] = {}
+    said: Dict[str, str] = {}
+    for name in hosts:
+        beat, signin = beats.get(name) or {}, rows.get("signin@" + name)
+        age, signed = runner_age(beat), runner_age(signin)
+        load = core_load(beat, new.count(name))
+        valid = signed is not None and signed <= SIGNIN_MAX_MIN
+        if age is None:
+            said[name] = "no beat"
+        elif not -1 <= age <= limit:
+            said[name] = "beat {:.0f} min old".format(age)
+        elif signin and not (signin.get("state") == "done" and valid):
+            said[name] = "sign-in needs renewal"
+        elif load is None and len(hosts) > 1:
+            said[name] = "no load in its beat"
+        else:
+            loads[name] = load or 0
+            said[name] = "{:.2f}".format(loads[name])
+    pick = min(loads, key=lambda h: loads[h]) if loads else ""
+    rest = ["{} {}".format("here" if h == me else h, said[h]) for h in hosts if h != pick]
+    if not pick:
+        return "", "no host fits ({})".format("; ".join(rest))
+    parts = [said[pick] + " a core"] + rest if rest else [alone]
+    if "signin@" + pick not in rows:
+        parts.append("sign-in not checked")
+    return pick, "; ".join(parts)
+
+
+def needs_table(path: Path) -> Dict[str, List[str]]:
+    """What a step can need, and the ids of the hosts that have it."""
+    try:
+        table = json.loads(path.read_text(encoding="utf-8"))
+        for hosts in table.values():
+            if not (isinstance(hosts, list) and hosts and all(isinstance(h, str) for h in hosts)):
+                raise ValueError("a need is not a list of host ids")
+    except (OSError, ValueError, AttributeError) as exc:
+        sys.exit("fleet: bad {}: {}; --host works without it".format(path, exc))
+    return dict(table)
+
+
+def last_host(folder: str, rows: Dict[str, fl.Row]) -> str:
+    """Where the last dispatch to this folder went that its runner did not refuse, or ""."""
+    where, last = home_folder(folder), ""
+    for row in fl.read(fl.dispatch_path()):
+        need = str((rows.get(row["id"]) or {}).get("need") or "")
+        if row.get("folder") == where and not need.startswith("dispatch refused"):
+            last = str(row.get("to") or "")
+    return last
+
+
+def choose_host(
+    args: argparse.Namespace, hosts: List[str], folder: str, step: fl.Row, new: List[str]
+) -> Tuple[str, str]:
+    me, why = fl.host(), "needs {}: ".format(args.needs)
+    if hosts != [me]:
+        if not args.name:
+            sys.exit("fleet: --needs {} needs --name".format(args.needs))
+        try:
+            work_folder(folder)
+        except ValueError as exc:
+            sys.exit("fleet: --needs {} can leave this host: {}".format(args.needs, exc))
+    rows = fl.fold_dir("outbox")
+    # A start here makes the folder at once; one on another host does not.
+    here = me if os.path.isdir(folder) else ""
+    used = here if here in hosts else last_host(folder, rows) or here
+    to, text = "", ""
+    if hosts == [me]:
+        to, text = me, "only here"
+    elif me in hosts and here:
+        to, text = me, "its folder is here"
+    elif me in hosts and any(t.startswith("allow/") for t in step.get("tags") or []):
+        to, text = me, "its step has an allow/ tag"
+    elif used in hosts:
+        to, text = least_busy([used], new, rows, "its folder is there")
+    if not to:
+        to, text = least_busy(hosts, new, rows, "only there")
+    if not to and me not in hosts:
+        seen = {h: b["at"] for h, b in heartbeats().items() if runner_age(b) is not None}
+        last = ["{} last seen {}".format(h, seen.get(h, "never")) for h in hosts]
+        sys.exit(
+            "fleet: --needs {}: {} and this host does not have it: {}. Ask the user to wake the"
+            " Mac, to start that runner or to sign in there".format(
+                args.needs, text, ", ".join(last)
+            )
+        )
+    if not to:
+        to, text = me, text + ", so here"
+    if used not in ("", to):
+        text += "; its folder is " + ("here" if used == me else "on " + used)
+    there = (r for r in rows.values() if r.get("host") == to and r.get("state") != "gone")
+    if to != me and any(fl.crew_name(r) == args.name for r in there):
+        sys.exit("fleet: name {} is in use on {}: give another --name".format(args.name, to))
+    return to, why + text
+
+
+def place(
+    args: argparse.Namespace, settings: Optional[str], folder: str, step: fl.Row
+) -> Tuple[str, str, bool]:
+    """The host of this dispatch, why, and whether the need let it leave this host."""
+    me = fl.host()
+    to, why = "", ""
+    if args.host:
+        to, why = runner_host(args.host), "--host"
+    elif args.resume:
+        to, why = me, "--resume"
+    elif args.role != "worker":
+        to, why = me, "--role " + args.role
+    path = Path(os.path.realpath(settings or "")).parent / "needs.json"
+    if not settings or not path.is_file():
+        if args.needs and not to:
+            sys.exit("fleet: --needs: no needs.json beside the worker settings")
+        return to or me, why, False
+    hosts: List[str] = []
+    if not to:
+        table = needs_table(path)
+        if args.needs not in table:
+            sys.exit(
+                "fleet: say what the step cannot do without: --needs {} (or --host)".format(
+                    "|".join(table)
+                )
+            )
+        hosts = table[args.needs]
+    state = fl.state_dir() / "placed.json"
+    with fl.Locked(state):
+        try:
+            placed = [(str(h), float(t)) for h, t in json.loads(state.read_text("utf-8"))]
+        except (OSError, ValueError, TypeError):
+            placed = []
+        placed = [(h, t) for h, t in placed if abs(time.time() - t) <= PLACED_S]
+        if not to:
+            to, why = choose_host(args, hosts, folder, step, [h for h, _ in placed])
+        fl.write_file(state, json.dumps(placed + [(to, time.time())]).encode())
+    return to, why, bool(hosts) and hosts != [me]
 
 
 def runner_host(name: str) -> str:
@@ -816,7 +987,7 @@ def home_folder(folder: str) -> str:
     return folder
 
 
-def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str) -> int:
+def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str, why: str) -> int:
     if not args.name:
         sys.exit("fleet: --host {} needs --name".format(to))
     if args.resume or args.role != "worker":
@@ -831,6 +1002,7 @@ def dispatch_remote(args: argparse.Namespace, to: str, folder: str, text: str) -
     if args.step:
         fields = {"state": "busy", "session": sid, "folder": where, "name": args.name, "host": to}
         fields.update(model=args.model or "", effort=args.effort or "", profile=args.profile)
+        fields["why"] = why
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     fl.write_file(fl.dispatch_path().with_suffix("") / (sid + ".txt"), data)
     item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
@@ -865,6 +1037,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if role == "plead" and (args.role != "worker" or args.project != mine.get("FLEET_PROJECT")):
         sys.exit("fleet: a familiar dispatches only workers in its own project")
     folder = os.path.abspath(os.path.expanduser(args.folder))
+    if args.resume and not args.host:
+        ran = (fl.fold_dir("outbox").get(args.resume) or {}).get("host") or fl.host()
+        if ran != fl.host():
+            text = "fleet: session {} ran on {}: start a new worker there with --host {}"
+            sys.exit(text.format(args.resume, ran, ran))
+    step: Optional[fl.Row] = None
     if args.step and not args.project:
         sys.exit("fleet: --step needs --project")
     if args.project:
@@ -884,14 +1062,16 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             sys.exit("fleet: cannot read --text-file: {}".format(exc))
     if len(text.encode()) > TEXT_MAX:
         sys.exit("fleet: prompt is over {} bytes (tmux limit)".format(TEXT_MAX))
-    to = runner_host(args.host) if args.host else fl.host()
-    if to != fl.host():
-        args.profile = args.profile or FULL
-        return dispatch_remote(args, to, folder, text)
-    if args.name and has_session(args.name):
-        sys.exit("fleet: tmux session {} exists".format(args.name))
     if settings:
         settings = os.path.abspath(os.path.expanduser(settings))
+    to, why, roams = place(args, settings, folder, step or {})
+    if why:
+        print("fleet: host {}: {}".format(to, why), file=sys.stderr)
+    if to != fl.host():
+        args.profile = args.profile or FULL
+        return dispatch_remote(args, to, folder, text, why)
+    if args.name and has_session(args.name):
+        sys.exit("fleet: tmux session {} exists".format(args.name))
     args.profile = args.profile or default_profile(args.role, args.resume, settings)
     try:
         mcp = profile_config(args.profile, settings)
@@ -906,6 +1086,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             name, n = "{}-{}".format(base, n), n + 1
     sid = args.resume or str(uuid.uuid4())
     env = shade_env(args.item, args.project, args.step, settings, args.role)
+    if roams or (args.resume and (fl.fleet_dir() / "results" / sid).is_dir()):
+        env.update(results_env(sid))
     start_shade(name, folder, sid, env, settings, text, args.resume, args.model, args.effort, mcp)
     item = dict(inbox_items().get(args.item) or {"v": 1, "id": args.item, "kind": "task"})
     item.update(state="dispatched", folder=folder, at=fl.now())
@@ -914,7 +1096,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if args.step:
         fields = {"state": "busy", "session": sid, "folder": folder, "name": name}
         fields.update(host=fl.host(), model=args.model or "", effort=args.effort or "")
-        fields.update(profile=args.profile)
+        fields.update(profile=args.profile, why=why)
         fl.update(fl.projects_path(), args.project, step_change(args.project, args.step, fields))
     print(sid)
     return 0
@@ -1070,11 +1252,9 @@ def run_row(
                 argv = [tmux(), "send-keys", "-t", "=" + name + ":"] + keys
                 subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, timeout=TMUX_TIMEOUT)
             return
-        results = fl.fleet_dir() / "results" / row["id"]
-        results.mkdir(parents=True, exist_ok=True)
         os.makedirs(folder, exist_ok=True)
         env = shade_env(row["item"], row.get("project"), row.get("step"), settings, "worker")
-        env["FLEET_RESULTS"] = str(results)
+        env.update(results_env(row["id"]))
         model, effort = str(row.get("model") or ""), str(row.get("effort") or "")
         start_shade(name, folder, row["id"], env, settings, text, None, model, effort, mcp)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1157,7 +1337,7 @@ def cmd_run_dispatches(args: argparse.Namespace) -> int:
         print("fleet: --settings {} is missing or in FLEET_DIR".format(settings), file=sys.stderr)
         return 1
     me = fl.host()
-    beat = {"v": 1, "id": me, "os": sys.platform, "at": fl.now()}
+    beat = {"v": 1, "id": me, "os": sys.platform, "at": fl.now(), **host_load()}
     counted = sessions(time.time())
     beat["subagents"] = subagents(fl.fold(fl.read(fl.outbox_path())), counted["fresh"])
     beat["sessions"] = counted
@@ -1587,8 +1767,8 @@ def page_html(projects: List[fl.Row], rows: List[fl.Row], asks: List[fl.Row]) ->
         links = proj.get("links") or []
         cells = [[esc(x.get("kind")), esc(x.get("state")), link_html(x.get("url"))] for x in links]
         out.append(table_html(["kind", "state", "link"], cells))
-        keys = ["id", "crew", "kind", "state", "waiting_on", "need", "rec", "evidence", "checked"]
-        keys += ["answer", "at"]
+        keys = ["id", "crew", "host", "why", "kind", "state", "waiting_on", "need", "rec"]
+        keys += ["evidence", "checked", "answer", "at"]
         steps = [[cell(s, k) for k in keys] for s in proj.get("steps") or []]
         out.append(table_html(keys, steps))
         keys = ["step", "crew", "agent", "role", "state", "need", "at"]
@@ -1788,6 +1968,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--settings", metavar="PATH")
     p.add_argument("--name", type=tmux_name)
     p.add_argument("--host", help="a host id, or mac; its runner starts the worker")
+    what = "what the step cannot do without, a word of needs.json beside the settings: the least"
+    what += " busy host that has it starts the worker; --host wins"
+    p.add_argument("--needs", metavar="WORD", help=what)
     p.add_argument("--model", type=model_name, metavar="NAME", help="claude --model; else settings")
     p.add_argument("--effort", choices=EFFORTS, help="claude --effort; else settings")
     only = "only the MCP servers of mcp-NAME.json beside the settings; full: all; default: work"

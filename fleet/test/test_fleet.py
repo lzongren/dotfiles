@@ -2564,6 +2564,340 @@ class HostTest(FleetCase):
         self.assertNotIn(send, self.mac_rows())
         self.assertEqual(self.mac_rows()[row["id"]]["state"], "busy")
 
+    def needs(self, *extra: str, load: float = 16, cores: int = 32) -> Tuple[str, str]:
+        """Dispatch here in-process with a fixed load: the host and the line that says why."""
+        cli = load_script("fleet_cli", "fleet")
+        argv = ["dispatch", "--item", "i", "--text", "x", "--settings", str(self.settings)]
+        argv += [] if "--folder" in extra else ["--folder", str(self.work / uuid.uuid4().hex)]
+        argv += [] if "--name" in extra else ["--name", "w" + uuid.uuid4().hex]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(os, "getloadavg", return_value=(load, 0, 0)):
+            with mock.patch.object(os, "cpu_count", return_value=cores):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    try:
+                        cli.main(argv + list(extra))
+                    except SystemExit as stop:
+                        return "refused", str(stop.code)
+        uuid.UUID(out.getvalue().strip())
+        found = re.search(r"^fleet: host (\S+): (.+)$", err.getvalue(), re.M)
+        assert found is not None, err.getvalue()
+        return found.group(1), found.group(2)
+
+    def load_beat(self, host: str, load: Any, cores: Any = 32, age_min: float = 0) -> None:
+        self.beat(host, "linux", age_min)
+        path = fl.fleet_dir() / "hosts" / (host + ".json")
+        beat = dict(json.loads(path.read_text()), load=load, cores=cores)
+        fl.write_file(path, json.dumps(beat).encode())
+
+    def signin(self, host: str, state: str = "done", age_min: float = 0) -> None:
+        at = datetime.now(timezone.utc) - timedelta(minutes=age_min)
+        row = {"id": "signin@" + host, "host": host, "state": state}
+        row["at"] = at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        fl.append(fl.fleet_dir() / "outbox" / (host + ".jsonl"), row)
+
+    def table(self, **needs: Any) -> None:
+        needs = needs or {"nothing": ["arm", "box", "hosta"], "big": ["arm"], "files": ["hosta"]}
+        (self.settings.parent / "needs.json").write_text(json.dumps(needs))
+
+    def forget(self) -> None:
+        (self.root / "st" / "placed.json").unlink()
+
+    def test_a_need_goes_to_the_least_busy_host_that_has_it(self) -> None:
+        self.table()
+        for host in ("hosta", "arm", "box"):
+            self.signin(host)
+        for arm, box, here, want in (
+            (8, 12, 16, ("arm", "needs nothing: 0.25 a core; box 0.38; here 0.50")),
+            (40, 12, 16, ("box", "needs nothing: 0.38 a core; arm 1.25; here 0.50")),
+            (40, 32, 16, ("hosta", "needs nothing: 0.50 a core; arm 1.25; box 1.00")),
+            (8, 8, 8, ("arm", "needs nothing: 0.25 a core; box 0.25; here 0.25")),
+        ):
+            with self.subTest(arm=arm, box=box, here=here):
+                self.load_beat("arm", arm)
+                self.load_beat("box", box)
+                self.assertEqual(self.needs("--needs", "nothing", load=here), want)
+                self.forget()
+        self.load_beat("arm", 90)
+        self.assertEqual(self.needs("--needs", "big"), ("arm", "needs big: only there"))
+        got = self.needs("--needs", "files", load=90)
+        self.assertEqual(got, ("hosta", "needs files: only here"))
+        self.assertEqual(self.needs("--needs", "nothing", "--host", "arm"), ("arm", "--host"))
+
+    def test_a_host_that_is_offline_signed_out_or_has_no_load_is_out(self) -> None:
+        self.table(nothing=["arm", "hosta"], big=["arm"])
+        self.signin("hosta")
+        here = "needs nothing: 0.50 a core; arm "
+        self.assertEqual(self.needs("--needs", "nothing"), ("hosta", here + "no beat"))
+        for age, why in ((6, "beat 6 min old"), (-30, "beat -30 min old")):
+            self.load_beat("arm", 0, age_min=age)
+            self.forget()
+            self.assertEqual(self.needs("--needs", "nothing"), ("hosta", here + why))
+        bad: List[Tuple[Any, Any]] = [(None, 32), ("1", 32), (-50, 32), (float("nan"), 32)]
+        bad += [(float("inf"), 32), (True, 32), (10**400, 32), (1, 0), (1, "32"), (1, None)]
+        for load, cores in bad:
+            with self.subTest(load=str(load)[:9], cores=cores):
+                self.load_beat("arm", load, cores)
+                self.forget()
+                got = self.needs("--needs", "nothing")
+                self.assertEqual(got, ("hosta", here + "no load in its beat"))
+        self.load_beat("arm", 0)
+        rows = (("ask", 0, "hosta"), ("done", 13 * 60, "hosta"), ("done", 1, "arm"))
+        for state, age, want in rows:
+            with self.subTest(state=state, age=age):
+                self.signin("arm", state, age)
+                self.forget()
+                to, why = self.needs("--needs", "nothing")
+                self.assertEqual((to, "arm sign-in needs renewal" in why), (want, want == "hosta"))
+
+    def test_no_host_fits_starts_here_or_is_refused_when_here_lacks_the_word(self) -> None:
+        self.table(mac=["mac-1"], big=["arm", "mac-1"], nothing=["arm", "hosta"])
+        self.beat("mac-1", age_min=7)
+        want = ("mac-1", "needs mac: only there; sign-in not checked")
+        self.assertEqual(self.needs("--needs", "mac"), want)
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["--project", "proj:a", "--step", "s1"]
+        argv = ["project", "step", *step[:2], "--id", "s1", "--title", "T", "--tag", "allow/x"]
+        self.ok(*argv, env={"FLEET_ROLE": "lead"})
+        step += ["--folder", str(self.work / "on-the-mac")]
+        self.assertEqual(self.needs("--needs", "mac", *step)[0], "mac-1")
+        self.forget()
+        self.beat("mac-1", age_min=40)
+        files = (fl.projects_path(), fl.inbox_path())
+        before = [path.read_bytes() for path in files]
+        self.assertEqual(self.needs("--needs", "mac", *step)[0], "refused")
+        self.assertEqual([path.read_bytes() for path in files], before)
+        self.assertFalse((self.work / "on-the-mac").exists())
+        sent = list(fl.read(self.box / "hosta.jsonl"))
+        at = json.loads((fl.fleet_dir() / "hosts" / "mac-1.json").read_text())["at"]
+        for need, seen, last in (
+            ("mac", "mac-1 beat 40 min old", "mac-1 last seen " + at),
+            (
+                "big",
+                "arm no beat; mac-1 beat 40 min old",
+                "arm last seen never, mac-1 last seen " + at,
+            ),
+        ):
+            with self.subTest(need=need):
+                to, why = self.needs("--needs", need)
+                want = "--needs {}: no host fits ({}) and this host does not have it: {}. "
+                self.assertEqual(to, "refused")
+                self.assertIn(want.format(need, seen, last), why)
+        self.load_beat("arm", 0)
+        self.signin("arm", "ask")
+        to, why = self.needs("--needs", "big")
+        self.assertEqual(to, "refused")
+        self.assertIn("no host fits (arm sign-in needs renewal; mac-1 beat 40 min old) and", why)
+        self.assertEqual((self.starts(), list(fl.read(self.box / "hosta.jsonl"))), ([], sent))
+        self.assertFalse((self.root / "st" / "placed.json").exists())
+        arm = fl.fleet_dir() / "hosts" / "arm.json"
+        for at in ("junk\nfleet: host arm: ok", None, 7, {"a": 1}):
+            arm.write_text(json.dumps({"id": "arm", "at": at}))
+            why = self.needs("--needs", "big")[1]
+            self.assertIn(" arm last seen never, mac-1 last seen 20", why)
+        arm.write_text("[" * 200000)
+        self.signin("hosta", "ask")
+        why = "needs nothing: no host fits (arm no beat; here sign-in needs renewal), so here"
+        self.assertEqual(self.needs("--needs", "nothing"), ("hosta", why))
+
+    def test_dispatches_of_the_last_minutes_count_as_load(self) -> None:
+        self.table(nothing=["arm", "box"])
+        self.load_beat("arm", 14)
+        self.load_beat("box", 0.5)
+        got = [self.needs("--needs", "nothing")[0] for _ in range(16)]
+        self.assertEqual((got[0], got.count("box"), got.count("arm")), ("box", 10, 6))
+        state = self.root / "st" / "placed.json"
+        state.write_text(json.dumps([["box", time.time() - 301]] * 16))
+        self.assertEqual(self.needs("--needs", "nothing")[0], "box")
+        self.assertEqual(len(json.loads(state.read_text())), 1)
+        state.write_text("{")
+        self.assertEqual(self.needs("--needs", "nothing")[0], "box")
+        self.forget()
+        self.needs("--host", "arm")
+        self.needs("--resume", str(uuid.uuid4()))
+        self.assertEqual([h for h, _ in json.loads(state.read_text())], ["arm", "hosta"])
+
+    def test_two_dispatches_in_the_same_second_see_each_other(self) -> None:
+        self.table(nothing=["arm", "box"])
+        self.load_beat("arm", 0)
+        self.load_beat("box", 0)
+        argv = [sys.executable, FLEET, "dispatch", "--item", "i", "--text", "x"]
+        argv += ["--settings", str(self.settings), "--needs", "nothing"]
+        runs = [
+            subprocess.Popen(
+                argv + ["--folder", str(self.work / name), "--name", name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for name in ("a", "b", "c", "d")
+        ]
+        self.assertEqual([p.wait() for p in runs], [0] * 4)
+        to = sorted(r["to"] for r in fl.read(self.box / "hosta.jsonl"))
+        self.assertEqual(to, ["arm", "arm", "box", "box"])
+        with fl.Locked(self.root / "st" / "placed.json"):
+            run = subprocess.Popen(
+                argv + ["--folder", str(self.work / "e"), "--name", "e"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run.wait(timeout=3)
+        self.assertEqual(run.wait(), 0)
+
+    def test_a_step_goes_to_the_host_that_has_its_folder(self) -> None:
+        self.table()
+        self.load_beat("arm", 0)
+        self.load_beat("box", 8)
+        used = ["--needs", "nothing", "--folder", str(self.work / "used")]
+        self.assertEqual(self.needs(*used)[0], "arm")
+        self.load_beat("arm", 90)
+        want = ("arm", "needs nothing: its folder is there; sign-in not checked")
+        self.assertEqual(self.needs(*used), want)
+        self.load_beat("arm", 90, age_min=30)
+        self.forget()
+        to, why = self.needs(*used)
+        self.assertEqual((to, why.split("; ")[-1]), ("box", "its folder is on arm"))
+        sid = list(fl.read(self.box / "hosta.jsonl"))[-1]["id"]
+        gone = {"id": sid, "host": "box", "state": "gone", "need": "dispatch refused: no profile"}
+        fl.append(fl.fleet_dir() / "outbox" / "box.jsonl", gone)
+        self.load_beat("arm", 90)
+        self.assertEqual(self.needs(*used), want)
+        here = ["--folder", str(self.work / "here")]
+        self.assertEqual(self.needs(*here, "--needs", "files")[0], "hosta")
+        (self.work / "here").mkdir(exist_ok=True)
+        want = ("hosta", "needs nothing: its folder is here")
+        self.assertEqual(self.needs(*here, "--needs", "nothing", load=900), want)
+        want = ("arm", "needs big: only there; sign-in not checked; its folder is here")
+        self.assertEqual(self.needs(*here, "--needs", "big"), want)
+        self.table(two=["arm", "box"], box=["box"], files=["hosta"])
+        want = ("arm", "needs two: its folder is there; sign-in not checked")
+        self.assertEqual(self.needs(*here, "--needs", "two"), want)
+        self.assertEqual(self.needs(*here, "--needs", "box")[0], "box")
+        self.load_beat("arm", 0)
+        self.assertEqual(self.needs(*here, "--needs", "two")[0], "box")
+        want = ("hosta", "needs files: only here; its folder is on arm")
+        self.assertEqual(self.needs(*used[2:], "--needs", "files"), want)
+
+    def test_a_step_with_a_grant_does_not_leave(self) -> None:
+        self.table()
+        self.load_beat("arm", 0)
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["--project", "proj:a", "--step", "s1"]
+        argv = ["project", "step", *step[:2], "--id", "s1", "--title", "T", "--tag", "allow/x"]
+        self.ok(*argv, env={"FLEET_ROLE": "lead"})
+        got = self.needs("--needs", "nothing", *step)
+        self.assertEqual(got, ("hosta", "needs nothing: its step has an allow/ tag"))
+        self.assertEqual(self.needs("--needs", "big", *step)[0], "arm")
+
+    def test_the_step_keeps_the_reason_of_its_last_dispatch(self) -> None:
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = ["--project", "proj:a", "--step", "s1"]
+        self.ok("project", "step", *step[:2], "--id", "s1", "--title", "T")
+        self.table()
+        self.load_beat("arm", 0)
+        self.load_beat("box", 90)
+
+        def kept() -> fl.Row:
+            return dict(fl.fold(fl.read(fl.projects_path()))["proj:a"]["steps"][0])
+
+        for extra, host in ((["--needs", "nothing"], "arm"), (["--host", "hosta"], "hosta")):
+            to, why = self.needs(*extra, *step)
+            self.assertEqual((to, kept()["host"], kept()["why"]), (host, host, why))
+        out = self.root / "page.html"
+        self.ok("page", "--out", str(out))
+        self.assertIn("<td>hosta</td><td>--host</td>", out.read_text())
+        self.ok("project", "step", *step[:2], "--id", "s1", "--session", str(uuid.uuid4()))
+        self.assertNotIn("why", kept())
+
+    def test_the_reason_gives_way_when_a_project_line_is_full(self) -> None:
+        cli = load_script("fleet_cli", "fleet")
+        steps = [{"id": "s{}".format(n), "state": "done", "title": "t"} for n in range(18)]
+        for step in steps:
+            step.update(session="u" * 36, folder="f" * 40, need="n" * 30, host="h", why="w" * 20)
+        rec = cli.fit({"id": "proj:a", "steps": [dict(s) for s in steps]})
+        self.assertEqual([rec["steps"][0].get(k) for k in ("need", "why")], [None, "w" * 20])
+        for step in steps:
+            step["why"] = "w" * 90
+        rec = cli.fit({"id": "proj:a", "steps": [dict(s) for s in steps]})
+        self.assertEqual([rec["steps"][0].get(k) for k in ("why", "folder")], [None, "f" * 40])
+        steps = [{"id": "s{}".format(n), "state": "busy", "why": "w" * 90} for n in range(18)]
+        steps[0].update(need="n" * 900, rec="r" * 900, answer="a" * 900)
+        rec = cli.fit({"id": "proj:a", "steps": steps}, "s1", ["why"])
+        self.assertEqual([len(rec["steps"][0][k]) for k in ("need", "rec", "answer")], [900] * 3)
+        self.assertEqual([s.get("why") for s in rec["steps"][:3]], [None, "w" * 90, None])
+
+    def test_a_worker_that_could_leave_gets_a_results_folder_here_too(self) -> None:
+        self.table()
+        for need, want in (("nothing", True), ("files", False)):
+            self.assertEqual(self.needs("--needs", need)[0], "hosta")
+            env = [a for a in self.starts()[-1] if a.startswith("FLEET_RESULTS=")]
+            self.assertEqual(bool(env), want)
+            if want:
+                self.assertTrue(Path(env[0].split("=", 1)[1]).is_dir())
+
+    def test_a_resume_keeps_the_results_folder(self) -> None:
+        self.table(nothing=["arm", "hosta"])
+        work = ["--folder", str(self.work / "t")]
+        self.assertEqual(self.needs("--needs", "nothing", *work)[0], "hosta")
+        start = self.starts()[-1]
+        sid = start[start.index("--session-id") + 1]
+        self.assertEqual(self.needs("--resume", sid, *work), ("hosta", "--resume"))
+        want = "FLEET_RESULTS=" + str(fl.fleet_dir() / "results" / sid)
+        self.assertIn(want, self.starts()[-1])
+        self.assertEqual(self.needs("--resume", str(uuid.uuid4()), *work)[0], "hosta")
+        self.assertNotIn("FLEET_RESULTS", " ".join(self.starts()[-1]))
+
+    def test_needs_refusals_start_nothing(self) -> None:
+        here = ["--needs", "nothing"]
+        self.assertIn("no needs.json", self.needs(*here)[1])
+        self.table()
+        self.load_beat("arm", 0)
+        fl.append(
+            fl.fleet_dir() / "outbox" / "arm.jsonl",
+            {"id": "r", "host": "arm", "state": "done", "link": "tmux:taken:1"},
+        )
+        for extra, err in (
+            ([], "--needs nothing|big|files (or --host)"),
+            (["--needs", "gpu"], "--needs nothing|big|files (or --host)"),
+            (here + ["--folder", str(self.root / "x")], "is not under"),
+            (here + ["--name", "taken"], "name taken is in use on arm"),
+        ):
+            with self.subTest(extra=extra):
+                to, why = self.needs(*extra)
+                self.assertEqual(to, "refused")
+                self.assertIn(err, why)
+        argv = ["dispatch", "--item", "i", "--text", "x", "--folder", str(self.work / "x")]
+        done = self.fleet(*argv, "--settings", str(self.settings), "--needs", "nothing")
+        self.assertIn("--needs nothing needs --name", done.stderr)
+        for text in ("{", "[]", '{"big": "arm"}', '{"big": []}', '{"big": [1]}'):
+            with self.subTest(text=text):
+                (self.settings.parent / "needs.json").write_text(text)
+                self.assertIn("--host works without it", self.needs(*here)[1])
+        self.assertEqual(self.starts(), [])
+        self.assertFalse(self.box.exists() or (self.root / "st" / "placed.json").exists())
+        self.assertEqual(self.needs("--host", "arm"), ("arm", "--host"))
+        fl.append(
+            fl.fleet_dir() / "outbox" / "arm.jsonl",
+            {"id": "r", "host": "arm", "state": "gone", "link": "tmux:taken:1"},
+        )
+        self.table()
+        self.assertEqual(self.needs("--needs", "big", "--name", "taken")[0], "arm")
+
+    def test_resume_and_a_project_lead_stay_here_without_a_need(self) -> None:
+        self.table()
+        sid = str(uuid.uuid4())
+        self.assertEqual(self.needs("--resume", sid), ("hosta", "--resume"))
+        self.assertEqual(self.needs("--role", "plead"), ("hosta", "--role plead"))
+        fl.append(fl.fleet_dir() / "outbox" / "arm.jsonl", {"id": sid, "host": "arm"})
+        self.ok("project", "set", "--id", "proj:a", "--title", "A")
+        step = {"id": "s1", "title": "T", "session": sid, "folder": "~/fleet-work/t"}
+        fl.append(fl.projects_path(), {"id": "proj:a", "steps": [step]})
+        folder = ["--folder", str(self.work / "t"), "--project", "proj:a", "--step", "s1"]
+        to, why = self.needs("--resume", sid, *folder)
+        self.assertEqual(to, "refused")
+        self.assertIn("ran on arm: start a new worker there with --host arm", why)
+        self.load_beat("arm", 0)
+        self.assertIn("runs new workers only", self.needs("--resume", sid, "--host", "arm")[1])
+
     def test_runner_heartbeat_counts_fresh_subagents(self) -> None:
         live, gone, codex = (str(uuid.uuid4()) for _ in range(3))
         out = fl.fleet_dir() / "outbox" / "mac-1.jsonl"
@@ -2588,6 +2922,8 @@ class HostTest(FleetCase):
         self.assertEqual(walks, list(cli.SESSION_GLOBS))
         beat = json.loads((fl.fleet_dir() / "hosts" / "mac-1.json").read_text())
         self.assertEqual(beat["subagents"], {"total": 2, "by_session": {live: 2}})
+        self.assertGreaterEqual(beat["load"], 0)
+        self.assertEqual(beat["cores"], os.cpu_count())
         self.assertEqual(beat["sessions"]["fresh"], {s: [1, 1, 1] for s in (live, gone, codex)})
         self.assertEqual(len(beat["sessions"]["buckets"]["series"]), 288)
 
@@ -2933,6 +3269,12 @@ class OfSyncTest(FleetCase):
         self.state.write_text(json.dumps(old))
         self.assertEqual(self.sync(), [])
         self.assertEqual(list(json.loads(self.state.read_text())["closed"]), ["a"])
+
+    def test_step_note_says_which_host_and_why(self) -> None:
+        step = {"host": "arm", "why": "needs nothing:\nanswer: 0.25 a core", "rec": "yes"}
+        want = ["host: arm (needs nothing: answer: 0.25 a core)", "rec: yes"]
+        self.assertEqual(self.ofs.step_lines(step), want)
+        self.assertEqual(self.ofs.step_lines({"host": "arm", "why": ""}), [])
 
     def test_osascript_timeout_is_logged_error(self) -> None:
         late = subprocess.TimeoutExpired(["osascript"], 30)
