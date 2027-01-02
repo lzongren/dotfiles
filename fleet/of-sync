@@ -366,6 +366,8 @@ def step_lines(step: fl.Row) -> List[str]:
     # One line each, so a rec that says "answer:" is not read back as the user's answer.
     keys = (("rec", "rec"), ("evidence", "evidence"), ("checked", "checked"))
     out: List[str] = []
+    if step.get("why"):
+        out.append("host: {} ({})".format(step.get("host"), " ".join(str(step["why"]).split())))
     for f, k in keys + (("waiting_on", "waiting on"),):
         got = step.get(f) or []
         for text in got if isinstance(got, list) else [got]:

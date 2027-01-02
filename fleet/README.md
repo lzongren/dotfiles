@@ -46,6 +46,7 @@ hostname. Folder: `FLEET_DIR`, default `~/fleet`.
 | `fleet dispatch --item --folder --text` | start `claude` in a new tmux session `cc-<folder>` |
 | `fleet dispatch --model NAME --effort LEVEL` | the same, with `claude --model` / `--effort` |
 | `fleet dispatch --profile NAME` | the same, with only the MCP servers of `mcp-NAME.json` |
+| `fleet dispatch --needs WORD` | the same, on the least busy host that has what the step needs |
 | `fleet dispatch --host`, `fleet run-dispatches` | start a worker on another host, by its runner |
 | `fleet send --row --text` | type text into the row's tmux pane, then Enter |
 | `fleet reap`, `fleet compact` | mark rows of dead pids `gone`; rewrite files over 500 lines |
@@ -78,8 +79,9 @@ fleet projects --status active
 `FLEET_WORKER_SETTINGS=<path>` adds `--settings <path>` to each worker. Every worker starts with
 `--permission-mode auto`. A project line stays
 under 4000 bytes: the CLI cuts the note (max 1500 chars); on overflow it keeps only `id`,
-`title`, `state`, `kind`, `at`, `session` and `folder` of done and dropped steps (`fleet project
-compact --id` does this on demand; earlier lines and `archive/` keep the full steps). If the line is
+`title`, `state`, `kind`, `at`, `session`, `folder`, `host` and `why` of done and dropped steps, then
+drops `host` and `why` there and `why` on open steps (`fleet project compact --id` cuts done and
+dropped steps that far on demand; earlier lines and `archive/` keep the full steps). If the line is
 still too long, `session` and `folder` go too (then `metrics` can miss a re-dispatch and `--resume`
 does not check the folder). The step being written keeps all its fields. Last, it cuts the note and
 step texts, also of open steps: older text first, the longest first, and what this call wrote only
@@ -143,7 +145,7 @@ fleet ask --project proj:docs --step q1 --question "Merge now or after the bake?
 
 Steps carry `rec` (the lead's recommendation), `answer` (the human's answer) and `waiting_on`
 (`lead`, `user` or a name). `of-sync` adds `rec: ...` and `waiting on: ...` lines to the step
-note, above your `answer:` section.
+note, above your `answer:` section, and `host: <id> (<why>)` when dispatch said why.
 
 `fleet ask` is the one way a lead asks you something. It writes the step (kind and state `ask`,
 waiting on `user`), appends one line to `asks/<host>.jsonl`, prints the last 5 asks of all hosts
@@ -237,7 +239,8 @@ fleet run-dispatches --settings ~/worker-settings.json   # what the runner job r
 
 `--host mac` is the one host whose runner reports `darwin` (fresh runners first); a host id works
 too. Dispatch exits 1 when that host's runner has not written `hosts/<id>.json` in 10 minutes. It
-needs `--name` and refuses `--resume` and `--role plead`. A folder under `$HOME` is stored as
+needs `--name` and refuses `--resume` and `--role plead`; `--resume` without `--host` refuses a
+session that ran on another host. A folder under `$HOME` is stored as
 `~/<path>` and the runner expands it with its own home. The order of writes is the busy step
 (`host` is set on it), then the prompt, then the row. `project step --session` takes a session
 UUID (or `''`) and refuses to change the session of a step busy on another host's dispatch unless
@@ -252,7 +255,9 @@ read. Codex rows and sessions with no fresh file are left out; a host with no ru
 The number means "wrote in the last 120 s", not "running": a sub-agent in a long tool call
 drops out, and one that just finished stays in for up to 120 s.
 
-The beat also has `sessions`, which counts every Claude session of the host, fleet row or not, so
+The beat also has `load` (the 1-minute load average) and `cores`, for `--needs` below.
+
+It also has `sessions`, which counts every Claude session of the host, fleet row or not, so
 a reader can count the sessions that have no row and draw a 24 h chart. A transcript is a main
 session (`~/.claude/projects/*/<id>.jsonl`), a sub-agent (`.../<id>/subagents/agent-*.jsonl`) or a
 workflow agent (`.../<id>/subagents/workflows/*/agent-*.jsonl`), in that order in each triple:
@@ -306,6 +311,43 @@ On macOS, `FLEET_WORKER_SETTINGS=<path> fleet/install.sh` also copies `fleet` an
 installed (<why>)` and adds no job when `FLEET_WORKER_SETTINGS` is not a file, tmux is missing or
 older than 3.0, or `claude --help` has no `auto` mode. On other hosts, run `fleet run-dispatches`
 from cron.
+
+### Which host: `--needs`
+
+The lead says what the step cannot do without; code picks the host and says why.
+
+```
+ --needs WORD ──> needs.json: the hosts that have it
+   ──> out: no fresh beat, sign-in over, no load in the beat
+   ──> lowest (load + 3 for each dispatch of the last 5 minutes) / cores
+   ──> stderr "fleet: host <id>: <why>", and `host` and `why` on the step
+```
+
+`needs.json` lies beside the worker settings and lists the host ids for each word:
+
+```json
+{"nothing": ["build-1", "build-2", "desk-1"], "big": ["build-1"],
+ "mac": ["mac-1"], "files": ["desk-1"]}
+```
+
+- `--host` wins. `--resume` and `--role plead` stay here and need no word. For these three the
+  reason is the flag itself, also without `needs.json`. With that file, each other dispatch without
+  a word is refused, and the error lists the words; without it there is no `--needs`.
+- A beat is fresh for 5 minutes. Where only one host can be meant (one in the list, or the one that
+  has the folder), it is fresh for 10 and needs no load. The sign-in is the row `signin@<host>`:
+  `done` and at most 12 hours old. No such row: `sign-in not checked`. At the same load the first
+  host of the list wins.
+- No host fits: the worker starts here, and the line says so. When this host does not have the word,
+  dispatch is refused, nothing starts, and the error says when each host of the word was last seen.
+- A word that other hosts have needs `--name` and a folder below `FLEET_WORK_DIR`. If this host has
+  it too, the step stays here when the folder exists here or the step has an `allow/` tag. Else a
+  folder goes to the host of its last dispatch, if that one has the word and fits. When the worker
+  starts somewhere else, the reason says where its folder is. Give two steps with one new folder one
+  after the other: at the same moment they can go to two hosts.
+- The worker gets `FLEET_RESULTS` on this host too, because its prompt was written before the host
+  was known.
+- The choice is made under a lock and counted in `$FLEET_STATE_DIR/placed.json`, so dispatches in
+  the same second see each other. One that is refused later counts too, for its 5 minutes.
 
 ## Files
 
